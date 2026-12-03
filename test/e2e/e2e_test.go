@@ -18,6 +18,7 @@ package e2e
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -204,6 +205,273 @@ spec:
 				"-o", "jsonpath={.status.scores[0].value}",
 			)
 		}).WithTimeout(3 * time.Minute).WithPolling(2 * time.Second).Should(Equal("42"))
+	})
+
+	It("sends a placement-backed scorer only to its Placement decisions", func() {
+		By("ensuring this test starts without the singleton distribution config")
+		_, err := utils.Run(exec.Command(
+			"kubectl", "delete", "dynamicscoringconfig", "dynamic-scoring-config",
+			"--namespace", hubNamespace, "--ignore-not-found",
+		))
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() string {
+			return kubectlJSONPath(
+				"get", "dynamicscoringconfig", "dynamic-scoring-config", "--namespace", hubNamespace,
+				"-o", "jsonpath={.metadata.name}",
+			)
+		}).WithTimeout(time.Minute).WithPolling(time.Second).Should(BeEmpty())
+
+		defer func() {
+			for _, args := range [][]string{
+				{"delete", "dynamicscorer", "e2e-placement-scorer", "--namespace", hubNamespace, "--ignore-not-found"},
+				{"delete", "placement", "e2e-score-placement", "--namespace", hubNamespace, "--ignore-not-found"},
+				{
+					"delete", "placementdecision", "-l",
+					"cluster.open-cluster-management.io/placement=e2e-score-placement",
+					"--namespace", hubNamespace, "--ignore-not-found",
+				},
+				{"delete", "addonplacementscores", "e2e-placement-score", "--namespace", loopbackClusterName, "--ignore-not-found"},
+			} {
+				_, _ = utils.Run(exec.Command("kubectl", args...))
+			}
+		}()
+
+		By("creating a Placement and its managed-cluster decision")
+		manifest := fmt.Sprintf(`apiVersion: cluster.open-cluster-management.io/v1beta1
+kind: Placement
+metadata:
+  name: e2e-score-placement
+  namespace: %s
+spec: {}
+---
+apiVersion: dynamic-scoring.open-cluster-management.io/v1alpha1
+kind: DynamicScorer
+metadata:
+  name: e2e-placement-scorer
+  namespace: %s
+spec:
+  description: Placement-backed scorer used by the e2e test
+  configURL: http://dsf-e2e-scorer.%s.svc.cluster.local:8080/config
+  configSyncMode: None
+  placementRef:
+    name: e2e-score-placement
+  location: Internal
+  scoreDestination: AddOnPlacementScore
+  source:
+    type: None
+  scoring:
+    host: http://dsf-e2e-scorer.%s.svc.cluster.local:8080
+    path: /scoring
+    params:
+      name: e2e-placement-score
+      interval: 2
+`, hubNamespace, hubNamespace, addonNamespace, addonNamespace)
+		apply := exec.Command("kubectl", "apply", "-f", "-")
+		apply.Stdin = strings.NewReader(manifest)
+		_, err = utils.Run(apply)
+		Expect(err).NotTo(HaveOccurred())
+
+		By("waiting for the score to reach the selected managed cluster")
+		Eventually(func() string {
+			return kubectlJSONPath(
+				"get", "addonplacementscores", "e2e-placement-score", "--namespace", loopbackClusterName,
+				"-o", "jsonpath={.status.scores[0].value}",
+			)
+		}).WithTimeout(3 * time.Minute).WithPolling(2 * time.Second).Should(Equal("42"))
+
+		By("removing the Placement and verifying the scorer worker stops")
+		stopsBeforeRemoval := strings.Count(agentLogs(), "Stopped scoring worker for e2e-placement-score")
+		_, err = utils.Run(exec.Command(
+			"kubectl", "get", "managedclustersetbinding", "global", "--namespace", hubNamespace,
+		))
+		Expect(err).NotTo(HaveOccurred(), "the test namespace should have the global ManagedClusterSetBinding")
+		_, err = utils.Run(exec.Command(
+			"kubectl", "delete", "placement", "e2e-score-placement", "--namespace", hubNamespace,
+		))
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() int {
+			return strings.Count(agentLogs(), "Stopped scoring worker for e2e-placement-score")
+		}).WithTimeout(60 * time.Second).WithPolling(time.Second).
+			Should(BeNumerically(">", stopsBeforeRemoval))
+	})
+
+	It("combines legacy and placement-backed scorers in one ManifestWork", func() {
+		defer func() {
+			for _, args := range [][]string{
+				{
+					"delete", "dynamicscorer", "e2e-mixed-legacy", "e2e-mixed-placed",
+					"--namespace", hubNamespace, "--ignore-not-found",
+				},
+				{"delete", "dynamicscoringconfig", "dynamic-scoring-config", "--namespace", hubNamespace, "--ignore-not-found"},
+				{"delete", "placement", "e2e-mixed-placement", "--namespace", hubNamespace, "--ignore-not-found"},
+				{
+					"delete", "placementdecision", "-l",
+					"cluster.open-cluster-management.io/placement=e2e-mixed-placement",
+					"--namespace", hubNamespace, "--ignore-not-found",
+				},
+				{
+					"delete", "addonplacementscores", "e2e-mixed-legacy-score", "e2e-mixed-placed-score",
+					"--namespace", loopbackClusterName, "--ignore-not-found",
+				},
+			} {
+				_, _ = utils.Run(exec.Command("kubectl", args...))
+			}
+		}()
+
+		By("creating a legacy config with a mask for the legacy scorer")
+		legacyManifest := fmt.Sprintf(`apiVersion: dynamic-scoring.open-cluster-management.io/v1alpha1
+kind: DynamicScoringConfig
+metadata:
+  name: dynamic-scoring-config
+  namespace: %s
+spec:
+  masks:
+  - clusterName: %s
+    scoreName: e2e-mixed-legacy-score
+`, hubNamespace, loopbackClusterName)
+		apply := exec.Command("kubectl", "apply", "-f", "-")
+		apply.Stdin = strings.NewReader(legacyManifest)
+		_, err := utils.Run(apply)
+		Expect(err).NotTo(HaveOccurred())
+
+		By("creating a Placement and one scorer in each targeting mode")
+		scorersManifest := fmt.Sprintf(`apiVersion: cluster.open-cluster-management.io/v1beta1
+kind: Placement
+metadata:
+  name: e2e-mixed-placement
+  namespace: %s
+spec: {}
+---
+apiVersion: dynamic-scoring.open-cluster-management.io/v1alpha1
+kind: DynamicScorer
+metadata:
+  name: e2e-mixed-legacy
+  namespace: %s
+spec:
+  description: Legacy scorer in mixed-mode e2e test
+  configURL: http://dsf-e2e-scorer.%s.svc.cluster.local:8080/config
+  configSyncMode: None
+  location: Internal
+  scoreDestination: AddOnPlacementScore
+  source:
+    type: None
+  scoring:
+    host: http://dsf-e2e-scorer.%s.svc.cluster.local:8080
+    path: /scoring
+    params:
+      name: e2e-mixed-legacy-score
+      interval: 2
+---
+apiVersion: dynamic-scoring.open-cluster-management.io/v1alpha1
+kind: DynamicScorer
+metadata:
+  name: e2e-mixed-placed
+  namespace: %s
+spec:
+  description: Placement-backed scorer in mixed-mode e2e test
+  configURL: http://dsf-e2e-scorer.%s.svc.cluster.local:8080/config
+  configSyncMode: None
+  placementRef:
+    name: e2e-mixed-placement
+  location: Internal
+  scoreDestination: AddOnPlacementScore
+  source:
+    type: None
+  scoring:
+    host: http://dsf-e2e-scorer.%s.svc.cluster.local:8080
+    path: /scoring
+    params:
+      name: e2e-mixed-placed-score
+      interval: 2
+`, hubNamespace, hubNamespace, addonNamespace, addonNamespace,
+			hubNamespace, addonNamespace, addonNamespace)
+		apply = exec.Command("kubectl", "apply", "-f", "-")
+		apply.Stdin = strings.NewReader(scorersManifest)
+		_, err = utils.Run(apply)
+		Expect(err).NotTo(HaveOccurred())
+
+		By("waiting for the placed scorer to run while the legacy scorer stays masked")
+		Eventually(func() string {
+			return kubectlJSONPath(
+				"get", "addonplacementscores", "e2e-mixed-placed-score", "--namespace", loopbackClusterName,
+				"-o", "jsonpath={.status.scores[0].value}",
+			)
+		}).WithTimeout(3 * time.Minute).WithPolling(2 * time.Second).Should(Equal("42"))
+		Eventually(func() string {
+			return kubectlJSONPath(
+				"get", "addonplacementscores", "e2e-mixed-legacy-score", "--namespace", loopbackClusterName,
+				"-o", "jsonpath={.metadata.name}",
+			)
+		}).WithTimeout(30 * time.Second).WithPolling(time.Second).Should(BeEmpty())
+
+		By("checking that both targeting modes share one ManifestWork when the legacy scorer is unmasked")
+		legacyManifest = fmt.Sprintf(`apiVersion: dynamic-scoring.open-cluster-management.io/v1alpha1
+kind: DynamicScoringConfig
+metadata:
+  name: dynamic-scoring-config
+  namespace: %s
+spec:
+  masks: []
+`, hubNamespace)
+		apply = exec.Command("kubectl", "apply", "-f", "-")
+		apply.Stdin = strings.NewReader(legacyManifest)
+		_, err = utils.Run(apply)
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() []string {
+			return manifestWorkScorerNames(loopbackClusterName)
+		}).WithTimeout(time.Minute).WithPolling(time.Second).
+			Should(ConsistOf("e2e-static-scorer", "e2e-mixed-legacy", "e2e-mixed-placed"))
+
+		By("confirming both scorers are running before deleting the singleton")
+		Eventually(func() string {
+			return kubectlJSONPath(
+				"get", "addonplacementscores", "e2e-mixed-legacy-score", "--namespace", loopbackClusterName,
+				"-o", "jsonpath={.status.scores[0].value}",
+			)
+		}).WithTimeout(30 * time.Second).WithPolling(time.Second).Should(Equal("42"))
+
+		By("checking that a mask removes only the legacy scorer from the shared work")
+		legacyManifest = fmt.Sprintf(`apiVersion: dynamic-scoring.open-cluster-management.io/v1alpha1
+kind: DynamicScoringConfig
+metadata:
+  name: dynamic-scoring-config
+  namespace: %s
+spec:
+  masks:
+  - clusterName: %s
+    scoreName: e2e-mixed-legacy-score
+`, hubNamespace, loopbackClusterName)
+		apply = exec.Command("kubectl", "apply", "-f", "-")
+		apply.Stdin = strings.NewReader(legacyManifest)
+		_, err = utils.Run(apply)
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() string {
+			return kubectlJSONPath(
+				"get", "addonplacementscores", "e2e-mixed-legacy-score", "--namespace", loopbackClusterName,
+				"-o", "jsonpath={.status.scores[0].value}",
+			)
+		}).WithTimeout(30 * time.Second).WithPolling(time.Second).Should(Equal("42"))
+		Eventually(func() []string {
+			return manifestWorkScorerNames(loopbackClusterName)
+		}).WithTimeout(time.Minute).WithPolling(time.Second).
+			Should(ConsistOf("e2e-static-scorer", "e2e-mixed-placed"))
+
+		By("deleting the singleton and confirming the placed scorer remains")
+		_, err = utils.Run(exec.Command(
+			"kubectl", "delete", "dynamicscoringconfig", "dynamic-scoring-config",
+			"--namespace", hubNamespace,
+		))
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() []string {
+			return manifestWorkScorerNames(loopbackClusterName)
+		}).WithTimeout(time.Minute).WithPolling(time.Second).
+			Should(ConsistOf("e2e-mixed-placed"))
+		Eventually(func() string {
+			return kubectlJSONPath(
+				"get", "addonplacementscores", "e2e-mixed-placed-score", "--namespace", loopbackClusterName,
+				"-o", "jsonpath={.status.scores[0].value}",
+			)
+		}).WithTimeout(30 * time.Second).WithPolling(time.Second).Should(Equal("42"))
 	})
 
 	It("refreshes auth from referenced Secret events and stops when a Secret is invalid", func() {
@@ -642,6 +910,44 @@ func kubectlJSONPath(args ...string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(output))
+}
+
+func manifestWorkScorerNames(clusterName string) []string {
+	workJSON := kubectlJSONPath(
+		"get", "manifestwork", "dynamic-scoring-config-manifestwork",
+		"--namespace", clusterName,
+		"-o", "json",
+	)
+	if workJSON == "" {
+		return nil
+	}
+	var work struct {
+		Spec struct {
+			Workload struct {
+				Manifests []json.RawMessage `json:"manifests"`
+			} `json:"workload"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal([]byte(workJSON), &work); err != nil || len(work.Spec.Workload.Manifests) == 0 {
+		return nil
+	}
+	var configMap struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := json.Unmarshal(work.Spec.Workload.Manifests[0], &configMap); err != nil {
+		return nil
+	}
+	var summaries []struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal([]byte(configMap.Data["summaries"]), &summaries); err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(summaries))
+	for _, summary := range summaries {
+		names = append(names, summary.Name)
+	}
+	return names
 }
 
 func e2eOCMBundleVersion() string {

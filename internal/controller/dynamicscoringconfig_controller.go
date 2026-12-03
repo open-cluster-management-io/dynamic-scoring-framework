@@ -19,12 +19,14 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"net/url"
 	"reflect"
 
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -35,6 +37,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
+	placementv1beta1 "open-cluster-management.io/api/cluster/v1beta1"
 	workv1 "open-cluster-management.io/api/work/v1"
 	dynamicscoringv1alpha1 "open-cluster-management.io/dynamic-scoring/api/v1alpha1"
 	"open-cluster-management.io/dynamic-scoring/pkg/common"
@@ -50,9 +53,13 @@ type DynamicScoringConfigReconciler struct {
 
 const dsFinalizer = "dynamic-scoring.open-cluster-management.io/dynamic-scoring-config-finalizer"
 
+type selectedClusters map[string]struct{}
+
 // +kubebuilder:rbac:groups=work.open-cluster-management.io,resources=manifestworks,verbs=create
 // +kubebuilder:rbac:groups=work.open-cluster-management.io,resources=manifestworks,resourceNames=dynamic-scoring-config-manifestwork,verbs=get;update;delete
 // +kubebuilder:rbac:groups=cluster.open-cluster-management.io,resources=managedclusters,verbs=list
+// +kubebuilder:rbac:groups=cluster.open-cluster-management.io,resources=placements,verbs=get;list;watch,namespace=system
+// +kubebuilder:rbac:groups=cluster.open-cluster-management.io,resources=placementdecisions,verbs=list;watch,namespace=system
 // +kubebuilder:rbac:groups=dynamic-scoring.open-cluster-management.io,resources=dynamicscoringconfigs,verbs=get;list;watch;update,namespace=system
 // +kubebuilder:rbac:groups=dynamic-scoring.open-cluster-management.io,resources=dynamicscoringconfigs/finalizers,verbs=update,namespace=system
 
@@ -66,52 +73,44 @@ func (r *DynamicScoringConfigReconciler) Reconcile(ctx context.Context, req ctrl
 	klog.Infof("Reconciling DynamicScoringConfig: %s", req.Name)
 
 	var config dynamicscoringv1alpha1.DynamicScoringConfig
+	configExists := true
+	configDeleting := false
 	if err := r.Get(ctx, req.NamespacedName, &config); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if !errors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+		configExists = false
 	}
 
 	// ignore if not the singleton config
-	if config.Name != common.DynamicScoringConfigName {
-		klog.InfoS("Ignoring DynamicScoringConfig with unexpected name", "name", config.Name)
+	if req.Name != common.DynamicScoringConfigName {
+		klog.InfoS("Ignoring DynamicScoringConfig with unexpected name", "name", req.Name)
 		return ctrl.Result{}, nil
 	}
 
 	// add finalizer if not present
-	if !controllerutil.ContainsFinalizer(&config, dsFinalizer) {
+	if configExists && !controllerutil.ContainsFinalizer(&config, dsFinalizer) {
 		klog.InfoS("Adding Finalizer for DynamicScoringConfig", "name", config.Name)
 		controllerutil.AddFinalizer(&config, dsFinalizer)
 		if err := r.Update(ctx, &config); err != nil {
-			return ctrl.Result{}, err
+			if errors.IsNotFound(err) {
+				configExists = false
+			} else {
+				return ctrl.Result{}, err
+			}
 		}
 	}
 
-	// delete existing ManifestWorks if config is deleted
-	if !config.DeletionTimestamp.IsZero() {
-		klog.InfoS("Deleting ManifestWorks for DynamicScoringConfig", "name", config.Name)
-		var clusters clusterv1.ManagedClusterList
-		if err := r.APIReader.List(ctx, &clusters); err != nil {
-			klog.ErrorS(err, "Failed to list ManagedClusters")
-			return ctrl.Result{}, err
-		}
-
-		for _, cluster := range clusters.Items {
-			err := deleteConfigManifestWork(ctx, r.Client, r.APIReader, cluster.Name)
-			if err != nil {
-				klog.ErrorS(err, "Failed to delete ManifestWork for cluster", "cluster", cluster.Name)
-				// continue deleting for other clusters even if one fails
-			}
-		}
-		controllerutil.RemoveFinalizer(&config, dsFinalizer)
-		if err := r.Update(ctx, &config); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, nil
-	} else {
-		klog.InfoS("No DynamicScoringConfig deletion detected", "name", config.Name)
+	if configExists && !config.DeletionTimestamp.IsZero() {
+		configDeleting = true
+		configExists = false
 	}
 
 	// build mask map for quick lookup
-	maskMap := buildMaskMap(config.Spec.Masks)
+	maskMap := map[string]struct{}{}
+	if configExists {
+		maskMap = buildMaskMap(config.Spec.Masks)
+	}
 
 	// list all DynamicScorers in the namespace
 	var scorerList dynamicscoringv1alpha1.DynamicScorerList
@@ -127,21 +126,65 @@ func (r *DynamicScoringConfigReconciler) Reconcile(ctx context.Context, req ctrl
 		return ctrl.Result{}, err
 	}
 
-	// build summary per cluster from scorers and config (e.g. masking)
-	clusterToSummaries := buildClusterToSummaries(ctx, clusters.Items, scorerList.Items, maskMap)
+	// Build Placement membership separately for each referenced placement. Missing placements
+	// deliberately produce an empty membership set so their scorers are removed from every spoke.
+	selectedClustersByPlacement := make(map[string]selectedClusters)
+	for _, scorer := range scorerList.Items {
+		if scorer.Spec.PlacementRef == nil {
+			continue
+		}
+		placementName := scorer.Spec.PlacementRef.Name
+		if problems := validation.IsDNS1123Subdomain(placementName); len(problems) > 0 {
+			klog.ErrorS(nil, "Skipping scorer with invalid Placement reference name",
+				"scorer", scorer.Name, "placement", placementName, "problems", problems)
+			continue
+		}
+		if _, loaded := selectedClustersByPlacement[placementName]; loaded {
+			continue
+		}
+		selectedClusters, err := readSelectedClusters(
+			ctx, r.APIReader, r.Namespace, placementName,
+		)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		selectedClustersByPlacement[placementName] = selectedClusters
+	}
+
+	// Build summary per cluster from legacy configuration or scorer-specific Placement decisions.
+	clusterToSummaries := buildClusterToSummariesWithPlacements(
+		clusters.Items, scorerList.Items, maskMap, selectedClustersByPlacement, configExists,
+	)
 	klog.InfoS("Cluster to Summaries Mapping", "mapping", clusterToSummaries)
 
 	// update or create ManifestWork per cluster
+	var reconcileErrors []error
 	for _, cluster := range clusters.Items {
 		clusterName := cluster.Name
 		currentSummaries := clusterToSummaries[clusterName]
 		err := updateConfigManifestWork(ctx, r.Client, r.APIReader, clusterName, currentSummaries)
 		if err != nil {
 			klog.ErrorS(err, "Failed to update ManifestWork for cluster", "cluster", clusterName)
+			reconcileErrors = append(reconcileErrors, fmt.Errorf("failed to update ManifestWork for cluster %s: %w", clusterName, err))
+		}
+	}
+	if len(reconcileErrors) > 0 {
+		return ctrl.Result{}, joinErrors(reconcileErrors)
+	}
+
+	// Keep the finalizer until every cluster has been reconciled. If any write failed,
+	// the returned error retries cleanup while preserving the config finalizer.
+	if configDeleting && controllerutil.ContainsFinalizer(&config, dsFinalizer) {
+		controllerutil.RemoveFinalizer(&config, dsFinalizer)
+		if err := r.Update(ctx, &config); err != nil && !errors.IsNotFound(err) {
 			return ctrl.Result{}, err
 		}
 	}
 	return ctrl.Result{}, nil
+}
+
+func joinErrors(errs []error) error {
+	return stderrors.Join(errs...)
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -153,28 +196,114 @@ func (r *DynamicScoringConfigReconciler) SetupWithManager(mgr ctrl.Manager) erro
 		return fmt.Errorf("uncached API reader must be set")
 	}
 
-	mapFn := handler.EnqueueRequestsFromMapFunc(
-		func(ctx context.Context, obj client.Object) []ctrl.Request {
-			if obj.GetNamespace() != r.Namespace {
-				return nil
-			}
-
-			return []ctrl.Request{
-				{NamespacedName: client.ObjectKey{
-					Name:      common.DynamicScoringConfigName,
-					Namespace: r.Namespace,
-				}},
-			}
-		})
-
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&dynamicscoringv1alpha1.DynamicScoringConfig{}).
 		Named("dynamicscoringconfig").
 		Watches(
 			&dynamicscoringv1alpha1.DynamicScorer{}, // Watch for changes in DynamicScorer
-			mapFn,
+			r.enqueueConfigForNamespacedObject(),
+		).
+		Watches(
+			&placementv1beta1.Placement{},
+			r.enqueueConfigForPlacement(),
+		).
+		Watches(
+			&placementv1beta1.PlacementDecision{},
+			r.enqueueConfigForPlacementDecision(),
 		).
 		Complete(r)
+}
+
+func (r *DynamicScoringConfigReconciler) enqueueConfigForNamespacedObject() handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(
+		func(_ context.Context, obj client.Object) []ctrl.Request {
+			if obj.GetNamespace() != r.Namespace {
+				return nil
+			}
+			return []ctrl.Request{r.configRequest()}
+		},
+	)
+}
+
+func (r *DynamicScoringConfigReconciler) enqueueConfigForPlacement() handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(
+		func(ctx context.Context, obj client.Object) []ctrl.Request {
+			if obj.GetNamespace() != r.Namespace {
+				return nil
+			}
+			if r.hasScorerReferencingPlacement(ctx, obj.GetName()) {
+				return []ctrl.Request{r.configRequest()}
+			}
+			return nil
+		},
+	)
+}
+
+func (r *DynamicScoringConfigReconciler) enqueueConfigForPlacementDecision() handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(
+		func(ctx context.Context, obj client.Object) []ctrl.Request {
+			if obj.GetNamespace() != r.Namespace {
+				return nil
+			}
+			placementName := obj.GetLabels()[placementv1beta1.PlacementLabel]
+			if placementName == "" {
+				return nil
+			}
+			if r.hasScorerReferencingPlacement(ctx, placementName) {
+				return []ctrl.Request{r.configRequest()}
+			}
+			return nil
+		},
+	)
+}
+
+func (r *DynamicScoringConfigReconciler) hasScorerReferencingPlacement(ctx context.Context, placementName string) bool {
+	var scorers dynamicscoringv1alpha1.DynamicScorerList
+	if err := r.List(ctx, &scorers, client.InNamespace(r.Namespace)); err != nil {
+		klog.ErrorS(err, "Failed to list DynamicScorers for Placement", "namespace", r.Namespace)
+		// Reconcile anyway so the controller can surface and retry transient read errors.
+		return true
+	}
+	for _, scorer := range scorers.Items {
+		if scorer.Spec.PlacementRef != nil && scorer.Spec.PlacementRef.Name == placementName {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *DynamicScoringConfigReconciler) configRequest() ctrl.Request {
+	return ctrl.Request{NamespacedName: client.ObjectKey{
+		Name:      common.DynamicScoringConfigName,
+		Namespace: r.Namespace,
+	}}
+}
+
+func readSelectedClusters(ctx context.Context, reader client.Reader, namespace, placementName string) (selectedClusters, error) {
+	clusters := make(selectedClusters)
+	var placement placementv1beta1.Placement
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: placementName}, &placement); err != nil {
+		if errors.IsNotFound(err) {
+			return clusters, nil
+		}
+		return nil, fmt.Errorf("failed to get Placement %s/%s: %w", namespace, placementName, err)
+	}
+
+	var decisions placementv1beta1.PlacementDecisionList
+	if err := reader.List(ctx, &decisions,
+		client.InNamespace(namespace),
+		client.MatchingLabels{placementv1beta1.PlacementLabel: placementName},
+	); err != nil {
+		return nil, fmt.Errorf("failed to list PlacementDecisions for %s/%s: %w", namespace, placementName, err)
+	}
+	for _, decision := range decisions.Items {
+		for _, clusterDecision := range decision.Status.Decisions {
+			if clusterDecision.ClusterName != "" {
+				clusters[clusterDecision.ClusterName] = struct{}{}
+			}
+		}
+	}
+	return clusters, nil
 }
 
 func buildMaskMap(masks []common.Mask) map[string]struct{} {
@@ -197,11 +326,12 @@ func isValidURL(s string) bool {
 	return err == nil && parsed.Scheme != "" && parsed.Host != ""
 }
 
-func buildClusterToSummaries(
-	_ context.Context,
+func buildClusterToSummariesWithPlacements(
 	clusters []clusterv1.ManagedCluster,
 	scorers []dynamicscoringv1alpha1.DynamicScorer,
 	maskMap map[string]struct{},
+	selectedClustersByPlacement map[string]selectedClusters,
+	configExists bool,
 ) map[string][]common.ScorerSummary {
 	clusterToSummaries := make(map[string][]common.ScorerSummary)
 	for _, cluster := range clusters {
@@ -211,6 +341,14 @@ func buildClusterToSummaries(
 		// build summaries for the cluster
 		// each element represents one scorer's summary
 		for _, scorer := range scorers {
+			if !configExists && scorer.Spec.PlacementRef == nil {
+				continue
+			}
+			if scorer.Spec.PlacementRef != nil {
+				if _, selected := selectedClustersByPlacement[scorer.Spec.PlacementRef.Name][clusterName]; !selected {
+					continue
+				}
+			}
 			// validate required fields
 			scoreName, err := getValidScoreName(scorer)
 			if err != nil {
@@ -218,7 +356,7 @@ func buildClusterToSummaries(
 				continue
 			}
 
-			if isMasked(maskMap, clusterName, scoreName) {
+			if scorer.Spec.PlacementRef == nil && isMasked(maskMap, clusterName, scoreName) {
 				continue
 			}
 
@@ -415,30 +553,8 @@ func updateConfigManifestWork(ctx context.Context, c client.Client, reader clien
 		}
 	} else {
 		klog.ErrorS(err, "Failed to get ManifestWork", "name", manifest.Name, "namespace", manifest.Namespace)
-	}
-	return nil
-}
-
-func deleteConfigManifestWork(ctx context.Context, c client.Client, reader client.Reader, clusterName string) error {
-	var existing workv1.ManifestWork
-	err := reader.Get(ctx, client.ObjectKey{
-		Name:      common.ManifestWorkConfigMapName,
-		Namespace: clusterName,
-	}, &existing)
-	if errors.IsNotFound(err) {
-		klog.InfoS("ManifestWork not found, nothing to delete", "name", common.ManifestWorkConfigMapName, "namespace", clusterName)
-		return nil
-	} else if err == nil {
-		if err := c.Delete(ctx, &existing); err != nil {
-			klog.ErrorS(err, "Failed to delete ManifestWork", "name", existing.Name, "namespace", existing.Namespace)
-			return err
-		}
-	} else {
-		klog.ErrorS(err, "Failed to get ManifestWork", "name", existing.Name, "namespace", existing.Namespace)
 		return err
 	}
-
-	klog.InfoS("Deleted ManifestWork", "name", existing.Name, "namespace", existing.Namespace)
 	return nil
 }
 

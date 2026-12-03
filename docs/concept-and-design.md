@@ -126,7 +126,15 @@ When implementing the scoring API in these use cases, the PF operator doesn't ne
 
 Users of this framework implement (or select) a scoring API and register it with the Dynamic Scoring Framework.
 
-Registered APIs are aggregated according to the DynamicScoringConfig and distributed as ConfigMaps to each managed cluster.
+Registered APIs are distributed as ConfigMaps to managed clusters according to each DynamicScorer's targeting mode:
+
+- **Without `spec.placementRef` (legacy targeting):** The singleton `DynamicScoringConfig` in the controller namespace governs distribution. The scorer is eligible on every managed cluster except where a mask excludes it. If the config is absent or deleted, legacy scorers are not distributed.
+- **With `spec.placementRef` (Placement targeting):** The PlacementDecisions from the referenced same-namespace OCM Placement select the recipient clusters. `DynamicScoringConfig`, including its masks, is ignored for that scorer and does not need to exist. A missing, deleted, or empty Placement means the scorer is distributed to no clusters.
+
+Removing `spec.placementRef` returns the scorer to legacy targeting.
+
+If the referenced Placement selects clusters based on AddOnPlacementScore values produced by this scorer, selection can be self-referential: no score is
+produced until the scorer is distributed, while distribution depends on the Placement decision.
 
 The DynamicScoringAgent deployed in each managed cluster monitors the distributed ConfigMap, retrieves time-series metrics from Prometheus, and calls the scoring API using these metrics as input.
 
@@ -142,8 +150,8 @@ Additionally, the agent updates the `AddonPlacementScore` resource in each manag
 2. **Create DynamicScorer CR**  
    Register scoring API info, authentication, and queries as a CRD
 
-3. **Create DynamicScoringConfig CR**  
-   Manage the set of scoring APIs to use
+3. **Configure scorer distribution**
+   Create a `DynamicScoringConfig` CR to manage scorers without `spec.placementRef`. Scorers with `spec.placementRef` use the referenced Placement and do not require a `DynamicScoringConfig`.
 
 4. **ConfigMaps are distributed to each cluster**  
    Automatically distributed via OCM

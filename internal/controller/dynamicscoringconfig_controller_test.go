@@ -17,18 +17,30 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	clusterv1 "open-cluster-management.io/api/cluster/v1"
+	placementv1beta1 "open-cluster-management.io/api/cluster/v1beta1"
+	workv1 "open-cluster-management.io/api/work/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	dynamicscoringv1alpha1 "open-cluster-management.io/dynamic-scoring/api/v1alpha1"
 	"open-cluster-management.io/dynamic-scoring/pkg/common"
 )
+
+const hubNamespace = "hub"
 
 var _ = Describe("DynamicScoringConfig helpers", func() {
 	Context("namespace scope", func() {
@@ -51,6 +63,210 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			actual := &dynamicscoringv1alpha1.DynamicScoringConfig{}
 			Expect(kubeClient.Get(ctx, types.NamespacedName{Name: config.Name, Namespace: config.Namespace}, actual)).To(Succeed())
 			Expect(actual.Finalizers).To(BeEmpty())
+		})
+	})
+
+	Context("missing singleton dynamicscoringconfig", func() {
+		It("keeps placed scorers and drops legacy scorers without deleting their shared ManifestWork", func(ctx SpecContext) {
+			scheme := runtime.NewScheme()
+			Expect(corev1.AddToScheme(scheme)).To(Succeed())
+			Expect(clusterv1.Install(scheme)).To(Succeed())
+			Expect(placementv1beta1.Install(scheme)).To(Succeed())
+			Expect(workv1.Install(scheme)).To(Succeed())
+			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
+			cluster := &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}}
+
+			placement := &placementv1beta1.Placement{
+				ObjectMeta: metav1.ObjectMeta{Name: "selected", Namespace: hubNamespace},
+			}
+			decision := &placementv1beta1.PlacementDecision{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "selected", Namespace: hubNamespace,
+					Labels: map[string]string{placementv1beta1.PlacementLabel: "selected"},
+				},
+				Status: placementv1beta1.PlacementDecisionStatus{
+					Decisions: []placementv1beta1.ClusterDecision{{ClusterName: "cluster-a"}},
+				},
+			}
+			placed := validSummaryScorer("placed")
+			placed.Namespace = hubNamespace
+			placed.Spec.PlacementRef = &corev1.LocalObjectReference{Name: "selected"}
+			legacy := validSummaryScorer("legacy")
+			legacy.Namespace = hubNamespace
+			kubeClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(cluster, placement, decision, &placed, &legacy).Build()
+			reconciler := &DynamicScoringConfigReconciler{
+				Client: kubeClient, APIReader: kubeClient, Namespace: hubNamespace,
+			}
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}})
+			Expect(err).NotTo(HaveOccurred())
+
+			actualWork := &workv1.ManifestWork{}
+			Expect(kubeClient.Get(ctx, types.NamespacedName{
+				Name: common.ManifestWorkConfigMapName, Namespace: "cluster-a",
+			}, actualWork)).To(Succeed())
+			Expect(actualWork.Spec.Workload.Manifests).To(HaveLen(1))
+			var actualConfigMap corev1.ConfigMap
+			Expect(json.Unmarshal(actualWork.Spec.Workload.Manifests[0].Raw, &actualConfigMap)).To(Succeed())
+			var summaries []common.ScorerSummary
+			Expect(json.Unmarshal([]byte(actualConfigMap.Data["summaries"]), &summaries)).To(Succeed())
+			Expect(summaries).To(HaveLen(1))
+			Expect(summaries[0].Name).To(Equal("placed"))
+		})
+	})
+
+	Context("deleting singleton config", func() {
+		It("removes the finalizer and retains only placed scorers", func(ctx SpecContext) {
+			scheme := runtime.NewScheme()
+			Expect(corev1.AddToScheme(scheme)).To(Succeed())
+			Expect(clusterv1.Install(scheme)).To(Succeed())
+			Expect(placementv1beta1.Install(scheme)).To(Succeed())
+			Expect(workv1.Install(scheme)).To(Succeed())
+			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
+
+			deletingAt := metav1.NewTime(time.Now())
+			config := &dynamicscoringv1alpha1.DynamicScoringConfig{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+					Finalizers: []string{dsFinalizer}, DeletionTimestamp: &deletingAt,
+				},
+			}
+			cluster := &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}}
+			placement := &placementv1beta1.Placement{
+				ObjectMeta: metav1.ObjectMeta{Name: "selected", Namespace: hubNamespace},
+			}
+			decision := &placementv1beta1.PlacementDecision{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "selected", Namespace: hubNamespace,
+					Labels: map[string]string{placementv1beta1.PlacementLabel: "selected"},
+				},
+				Status: placementv1beta1.PlacementDecisionStatus{
+					Decisions: []placementv1beta1.ClusterDecision{{ClusterName: "cluster-a"}},
+				},
+			}
+			placed := validSummaryScorer("placed")
+			placed.Namespace = hubNamespace
+			placed.Spec.PlacementRef = &corev1.LocalObjectReference{Name: "selected"}
+			legacy := validSummaryScorer("legacy")
+			legacy.Namespace = hubNamespace
+			kubeClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(config, cluster, placement, decision, &placed, &legacy).Build()
+			reconciler := &DynamicScoringConfigReconciler{
+				Client: kubeClient, APIReader: kubeClient, Namespace: hubNamespace,
+			}
+
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}})
+			Expect(err).NotTo(HaveOccurred())
+
+			actualConfig := &dynamicscoringv1alpha1.DynamicScoringConfig{}
+			err = kubeClient.Get(ctx, types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}, actualConfig)
+			if err == nil {
+				Expect(actualConfig.Finalizers).To(BeEmpty())
+			} else {
+				Expect(err).To(HaveOccurred())
+			}
+
+			actualWork := &workv1.ManifestWork{}
+			Expect(kubeClient.Get(ctx, types.NamespacedName{
+				Name: common.ManifestWorkConfigMapName, Namespace: "cluster-a",
+			}, actualWork)).To(Succeed())
+			var actualConfigMap corev1.ConfigMap
+			Expect(json.Unmarshal(actualWork.Spec.Workload.Manifests[0].Raw, &actualConfigMap)).To(Succeed())
+			var summaries []common.ScorerSummary
+			Expect(json.Unmarshal([]byte(actualConfigMap.Data["summaries"]), &summaries)).To(Succeed())
+			Expect(summaries).To(HaveLen(1))
+			Expect(summaries[0].Name).To(Equal("placed"))
+		})
+
+		It("continues cleaning later clusters and retains the finalizer until a retry completes", func(ctx SpecContext) {
+			scheme := runtime.NewScheme()
+			Expect(corev1.AddToScheme(scheme)).To(Succeed())
+			Expect(clusterv1.Install(scheme)).To(Succeed())
+			Expect(placementv1beta1.Install(scheme)).To(Succeed())
+			Expect(workv1.Install(scheme)).To(Succeed())
+			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
+
+			deletingAt := metav1.NewTime(time.Now())
+			config := &dynamicscoringv1alpha1.DynamicScoringConfig{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+					Finalizers: []string{dsFinalizer}, DeletionTimestamp: &deletingAt,
+				},
+			}
+			clusters := []runtime.Object{
+				&clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}},
+				&clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-b"}},
+			}
+			placement := &placementv1beta1.Placement{
+				ObjectMeta: metav1.ObjectMeta{Name: "selected", Namespace: hubNamespace},
+			}
+			decision := &placementv1beta1.PlacementDecision{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "selected", Namespace: hubNamespace,
+					Labels: map[string]string{placementv1beta1.PlacementLabel: "selected"},
+				},
+				Status: placementv1beta1.PlacementDecisionStatus{Decisions: []placementv1beta1.ClusterDecision{
+					{ClusterName: "cluster-a"}, {ClusterName: "cluster-b"},
+				}},
+			}
+			placed := validSummaryScorer("placed")
+			placed.Namespace = hubNamespace
+			placed.Spec.PlacementRef = &corev1.LocalObjectReference{Name: "selected"}
+			legacy := validSummaryScorer("legacy")
+			legacy.Namespace = hubNamespace
+			clusterAWork := buildConfigManifestWork("cluster-a", []common.ScorerSummary{{Name: "legacy"}, {Name: "placed"}})
+			clusterBWork := buildConfigManifestWork("cluster-b", []common.ScorerSummary{{Name: "legacy"}, {Name: "placed"}})
+			objects := []runtime.Object{
+				config, placement, decision, placed.DeepCopy(), legacy.DeepCopy(),
+				&clusterAWork, &clusterBWork,
+			}
+			objects = append(objects, clusters...)
+			baseClient := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objects...).Build()
+			failingClient := &manifestWorkUpdateFailureClient{
+				Client: baseClient, failNamespace: "cluster-a", fail: true,
+			}
+			reconciler := &DynamicScoringConfigReconciler{
+				Client: failingClient, APIReader: baseClient, Namespace: hubNamespace,
+			}
+
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}})
+			Expect(err).To(HaveOccurred())
+			Expect(failingClient.manifestWorkUpdates).To(ContainElements("cluster-a", "cluster-b"))
+
+			actualConfig := &dynamicscoringv1alpha1.DynamicScoringConfig{}
+			Expect(baseClient.Get(ctx, types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}, actualConfig)).To(Succeed())
+			Expect(actualConfig.Finalizers).To(ContainElement(dsFinalizer))
+			expectScorerNamesInManifestWork(ctx, baseClient, "cluster-a", "legacy", "placed")
+			expectScorerNamesInManifestWork(ctx, baseClient, "cluster-b", "placed")
+
+			failingClient.fail = false
+			failingClient.manifestWorkUpdates = nil
+			_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(failingClient.manifestWorkUpdates).To(ContainElement("cluster-a"))
+			actualConfig = &dynamicscoringv1alpha1.DynamicScoringConfig{}
+			err = baseClient.Get(ctx, types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}, actualConfig)
+			if err == nil {
+				Expect(actualConfig.Finalizers).NotTo(ContainElement(dsFinalizer))
+			} else {
+				Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			}
+			expectScorerNamesInManifestWork(ctx, baseClient, "cluster-a", "placed")
+			expectScorerNamesInManifestWork(ctx, baseClient, "cluster-b", "placed")
 		})
 	})
 
@@ -82,6 +298,184 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			Expect(cm.Name).To(Equal(common.DynamicScoringConfigName))
 			Expect(cm.Namespace).To(Equal(common.DynamicScoringNamespace))
 			Expect(cm.Data).To(HaveKey("summaries"))
+		})
+	})
+
+	Context("Placement-based distribution", func() {
+		It("isolates malformed placement references from legacy and valid placed scorers", func(ctx SpecContext) {
+			scheme := runtime.NewScheme()
+			Expect(corev1.AddToScheme(scheme)).To(Succeed())
+			Expect(clusterv1.Install(scheme)).To(Succeed())
+			Expect(placementv1beta1.Install(scheme)).To(Succeed())
+			Expect(workv1.Install(scheme)).To(Succeed())
+			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
+
+			cluster := &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}}
+			placement := &placementv1beta1.Placement{
+				ObjectMeta: metav1.ObjectMeta{Name: "selected", Namespace: hubNamespace},
+			}
+			decision := &placementv1beta1.PlacementDecision{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "selected", Namespace: hubNamespace,
+					Labels: map[string]string{placementv1beta1.PlacementLabel: "selected"},
+				},
+				Status: placementv1beta1.PlacementDecisionStatus{
+					Decisions: []placementv1beta1.ClusterDecision{{ClusterName: "cluster-a"}},
+				},
+			}
+			validPlaced := validSummaryScorer("valid-placed")
+			validPlaced.Namespace = hubNamespace
+			validPlaced.Spec.PlacementRef = &corev1.LocalObjectReference{Name: "selected"}
+			malformed := validSummaryScorer("malformed")
+			malformed.Namespace = hubNamespace
+			malformed.Spec.PlacementRef = &corev1.LocalObjectReference{Name: "/"}
+			legacy := validSummaryScorer("legacy")
+			legacy.Namespace = hubNamespace
+			config := &dynamicscoringv1alpha1.DynamicScoringConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: common.DynamicScoringConfigName, Namespace: hubNamespace},
+			}
+			baseClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+				cluster, placement, decision, &validPlaced, &malformed, &legacy, config,
+			).Build()
+			reader := rejectMalformedPlacementReader{Reader: baseClient}
+			reconciler := &DynamicScoringConfigReconciler{
+				Client: baseClient, APIReader: reader, Namespace: hubNamespace,
+			}
+
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}})
+			Expect(err).NotTo(HaveOccurred())
+			expectScorerNamesInManifestWork(ctx, baseClient, "cluster-a", "legacy", "valid-placed")
+		})
+
+		It("combines decisions from multiple PlacementDecision objects and skips masks", func() {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			Expect(corev1.AddToScheme(scheme)).To(Succeed())
+			Expect(clusterv1.Install(scheme)).To(Succeed())
+			Expect(placementv1beta1.Install(scheme)).To(Succeed())
+			Expect(workv1.Install(scheme)).To(Succeed())
+			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
+
+			placement := &placementv1beta1.Placement{
+				ObjectMeta: metav1.ObjectMeta{Name: "selected", Namespace: hubNamespace},
+			}
+			decisions := []*placementv1beta1.PlacementDecision{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "selected-1", Namespace: hubNamespace,
+						Labels: map[string]string{placementv1beta1.PlacementLabel: "selected"},
+					},
+					Status: placementv1beta1.PlacementDecisionStatus{Decisions: []placementv1beta1.ClusterDecision{
+						{ClusterName: "cluster-a"}, {ClusterName: "cluster-b"},
+					}},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "selected-2", Namespace: hubNamespace,
+						Labels: map[string]string{placementv1beta1.PlacementLabel: "selected"},
+					},
+					Status: placementv1beta1.PlacementDecisionStatus{Decisions: []placementv1beta1.ClusterDecision{
+						{ClusterName: "cluster-c"},
+					}},
+				},
+			}
+			clusters := []runtime.Object{
+				&clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}},
+				&clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-b"}},
+				&clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-c"}},
+			}
+			placed := validSummaryScorer("placement-scorer")
+			placed.Namespace = hubNamespace
+			placed.Spec.PlacementRef = &corev1.LocalObjectReference{Name: "selected"}
+			legacy := validSummaryScorer("legacy-scorer")
+			legacy.Namespace = hubNamespace
+			config := &dynamicscoringv1alpha1.DynamicScoringConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: common.DynamicScoringConfigName, Namespace: hubNamespace},
+			}
+			objects := []runtime.Object{placement}
+			for _, decision := range decisions {
+				objects = append(objects, decision)
+			}
+			objects = append(objects, clusters...)
+			objects = append(objects, placed.DeepCopy(), legacy.DeepCopy(), config)
+			reader := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objects...).Build()
+
+			selected, err := readSelectedClusters(ctx, reader, hubNamespace, "selected")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(selected).To(HaveLen(3))
+			Expect(selected).To(HaveKey("cluster-a"))
+			Expect(selected).To(HaveKey("cluster-b"))
+			Expect(selected).To(HaveKey("cluster-c"))
+
+			reconciler := &DynamicScoringConfigReconciler{
+				Client: reader, APIReader: reader, Namespace: hubNamespace,
+			}
+			_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}})
+			Expect(err).NotTo(HaveOccurred())
+			expectScorerNamesInManifestWork(ctx, reader, "cluster-a", "placement-scorer", "legacy-scorer")
+			expectScorerNamesInManifestWork(ctx, reader, "cluster-b", "placement-scorer", "legacy-scorer")
+			expectScorerNamesInManifestWork(ctx, reader, "cluster-c", "placement-scorer", "legacy-scorer")
+
+			decisions[1].Status.Decisions = nil
+			Expect(reader.Update(ctx, decisions[1])).To(Succeed())
+			selectedAfterRemoval, err := readSelectedClusters(ctx, reader, hubNamespace, "selected")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(selectedAfterRemoval).To(HaveLen(2))
+			_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}})
+			Expect(err).NotTo(HaveOccurred())
+			expectScorerNamesInManifestWork(ctx, reader, "cluster-a", "placement-scorer", "legacy-scorer")
+			expectScorerNamesInManifestWork(ctx, reader, "cluster-b", "placement-scorer", "legacy-scorer")
+			expectScorerNamesInManifestWork(ctx, reader, "cluster-c", "legacy-scorer")
+
+			missing, err := readSelectedClusters(ctx, reader, hubNamespace, "missing")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(missing).To(BeEmpty())
+		})
+
+		It("maps selected scorers without applying masks while preserving legacy masks", func() {
+			selectedScorer := validSummaryScorer("placement-scorer")
+			selectedScorer.Spec.PlacementRef = &corev1.LocalObjectReference{Name: "selected"}
+			legacyScorer := validSummaryScorer("legacy-scorer")
+			clusters := []clusterv1.ManagedCluster{
+				{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "cluster-b"}},
+			}
+			result := buildClusterToSummariesWithPlacements(
+				clusters,
+				[]dynamicscoringv1alpha1.DynamicScorer{selectedScorer, legacyScorer},
+				buildMaskMap([]common.Mask{{ClusterName: "cluster-a", ScoreName: "score"}}),
+				map[string]selectedClusters{"selected": {"cluster-a": {}}},
+				true,
+			)
+
+			Expect(result["cluster-a"]).To(HaveLen(1))
+			Expect(result["cluster-a"][0].Name).To(Equal("placement-scorer"))
+			Expect(result["cluster-b"]).To(HaveLen(1))
+			Expect(result["cluster-b"][0].Name).To(Equal("legacy-scorer"))
+
+			updatedPlacement := map[string]selectedClusters{"selected": {"cluster-b": {}}}
+			afterDecisionChange := buildClusterToSummariesWithPlacements(
+				clusters, []dynamicscoringv1alpha1.DynamicScorer{selectedScorer},
+				map[string]struct{}{}, updatedPlacement,
+				true,
+			)
+			Expect(afterDecisionChange["cluster-a"]).To(BeEmpty())
+			Expect(afterDecisionChange["cluster-b"]).To(HaveLen(1))
+			Expect(afterDecisionChange["cluster-b"][0].Name).To(Equal("placement-scorer"))
+
+			withoutConfig := buildClusterToSummariesWithPlacements(
+				clusters, []dynamicscoringv1alpha1.DynamicScorer{selectedScorer, legacyScorer},
+				map[string]struct{}{}, map[string]selectedClusters{"selected": {"cluster-a": {}}}, false,
+			)
+			Expect(withoutConfig["cluster-a"]).To(HaveLen(1))
+			Expect(withoutConfig["cluster-a"][0].Name).To(Equal("placement-scorer"))
+			Expect(withoutConfig["cluster-b"]).To(BeEmpty())
 		})
 	})
 
@@ -171,3 +565,83 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 		})
 	})
 })
+
+func expectScorerNamesInManifestWork(
+	ctx context.Context,
+	reader client.Reader,
+	clusterName string,
+	expectedNames ...string,
+) {
+	work := &workv1.ManifestWork{}
+	Expect(reader.Get(ctx, types.NamespacedName{
+		Name: common.ManifestWorkConfigMapName, Namespace: clusterName,
+	}, work)).To(Succeed())
+	Expect(work.Spec.Workload.Manifests).To(HaveLen(1))
+	var configMap corev1.ConfigMap
+	Expect(json.Unmarshal(work.Spec.Workload.Manifests[0].Raw, &configMap)).To(Succeed())
+	var summaries []common.ScorerSummary
+	Expect(json.Unmarshal([]byte(configMap.Data["summaries"]), &summaries)).To(Succeed())
+	names := make([]string, 0, len(summaries))
+	for _, summary := range summaries {
+		names = append(names, summary.Name)
+	}
+	Expect(names).To(ConsistOf(expectedNames))
+}
+
+func validSummaryScorer(name string) dynamicscoringv1alpha1.DynamicScorer {
+	return dynamicscoringv1alpha1.DynamicScorer{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: dynamicscoringv1alpha1.DynamicScorerSpec{
+			ConfigURL:        "http://scorer.example.com/config",
+			ConfigSyncMode:   common.ConfigSyncModeNone,
+			Location:         common.LocationInternal,
+			ScoreDestination: common.ScoreDestinationAddOnPlacementScore,
+			Source: dynamicscoringv1alpha1.SourceConfigWithAuth{
+				Type: common.SourceTypeNone,
+			},
+			Scoring: dynamicscoringv1alpha1.ScoringConfigWithAuth{
+				Host:   "http://scorer.example.com",
+				Path:   "/score",
+				Params: &common.ScoringParams{Name: "score", Interval: 30},
+			},
+		},
+		Status: dynamicscoringv1alpha1.DynamicScorerStatus{HealthStatus: common.ScorerHealthStatusActive},
+	}
+}
+
+type manifestWorkUpdateFailureClient struct {
+	client.Client
+	failNamespace       string
+	fail                bool
+	manifestWorkUpdates []string
+}
+
+func (c *manifestWorkUpdateFailureClient) Update(
+	ctx context.Context,
+	obj client.Object,
+	opts ...client.UpdateOption,
+) error {
+	if manifestWork, ok := obj.(*workv1.ManifestWork); ok {
+		c.manifestWorkUpdates = append(c.manifestWorkUpdates, manifestWork.Namespace)
+		if c.fail && manifestWork.Namespace == c.failNamespace {
+			return fmt.Errorf("injected ManifestWork update failure for %s", manifestWork.Namespace)
+		}
+	}
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+type rejectMalformedPlacementReader struct {
+	client.Reader
+}
+
+func (r rejectMalformedPlacementReader) Get(
+	ctx context.Context,
+	key client.ObjectKey,
+	obj client.Object,
+	opts ...client.GetOption,
+) error {
+	if key.Name == "/" {
+		return fmt.Errorf("invalid Placement name %q", key.Name)
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}

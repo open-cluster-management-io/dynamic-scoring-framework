@@ -246,19 +246,32 @@ placements:
 			if controllerRole.Namespace != tc.hub {
 				t.Errorf("resource-controller Role namespace=%q; want %q", controllerRole.Namespace, tc.hub)
 			}
-			if len(controllerRole.Rules) != 4 {
-				t.Errorf("resource-controller Role has %d rules; want 4", len(controllerRole.Rules))
+			if len(controllerRole.Rules) != 6 {
+				t.Errorf("resource-controller Role has %d rules; want 6", len(controllerRole.Rules))
 			}
-			var hasConfigFinalizerRule bool
+			var hasConfigFinalizerRule, hasPlacementReadRule, hasPlacementDecisionListRule bool
 			for _, rule := range controllerRole.Rules {
 				if reflect.DeepEqual(rule.APIGroups, []string{"dynamic-scoring.open-cluster-management.io"}) &&
 					reflect.DeepEqual(rule.Resources, []string{"dynamicscoringconfigs/finalizers"}) &&
 					reflect.DeepEqual(rule.Verbs, []string{"update"}) {
 					hasConfigFinalizerRule = true
 				}
+				if reflect.DeepEqual(rule.APIGroups, []string{"cluster.open-cluster-management.io"}) &&
+					reflect.DeepEqual(rule.Resources, []string{"placements"}) &&
+					reflect.DeepEqual(rule.Verbs, []string{"get", "list", "watch"}) {
+					hasPlacementReadRule = true
+				}
+				if reflect.DeepEqual(rule.APIGroups, []string{"cluster.open-cluster-management.io"}) &&
+					reflect.DeepEqual(rule.Resources, []string{"placementdecisions"}) &&
+					reflect.DeepEqual(rule.Verbs, []string{"list", "watch"}) {
+					hasPlacementDecisionListRule = true
+				}
 			}
 			if !hasConfigFinalizerRule {
 				t.Error("resource-controller Role must allow updating DynamicScoringConfig finalizers")
+			}
+			if !hasPlacementReadRule || !hasPlacementDecisionListRule {
+				t.Error("resource-controller Role must read Placements and PlacementDecisions")
 			}
 			if tc.name == customChartCaseName {
 				assertExtraVolumeAndMount(t, deployment, "custom-volume", "/custom")

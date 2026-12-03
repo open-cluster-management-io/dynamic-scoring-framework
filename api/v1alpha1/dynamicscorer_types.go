@@ -20,6 +20,7 @@ package v1alpha1
 // DynamicScorer CRs are used to register scoring APIs and to configure how scores are fetched.
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"open-cluster-management.io/dynamic-scoring/pkg/common"
 )
@@ -87,6 +88,11 @@ type DynamicScorerSpec struct {
 	// Full mode means the agent fetches the complete configuration from the specified ConfigURL,
 	// while None mode indicates that no configuration synchronization is performed.
 	ConfigSyncMode common.ConfigSyncMode `json:"configSyncMode"`
+	// PlacementRef optionally references a same-namespace OCM Placement whose PlacementDecisions
+	// determine the managed clusters that receive this scorer. When set, DynamicScoringConfig
+	// masks do not apply to this scorer.
+	// +kubebuilder:validation:XValidation:rule="has(self.name) && size(self.name) > 0",message="placementRef.name must be non-empty"
+	PlacementRef *corev1.LocalObjectReference `json:"placementRef,omitempty"`
 	// +kubebuilder:validation:Enum=Internal;External
 	// Location indicates whether the Dynamic Scorer is hosted within the cluster (`Internal`)
 	// or outside the cluster (`External`).

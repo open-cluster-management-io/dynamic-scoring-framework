@@ -47,6 +47,7 @@ import (
 	// +kubebuilder:scaffold:imports
 
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
+	placementv1beta1 "open-cluster-management.io/api/cluster/v1beta1"
 	workv1 "open-cluster-management.io/api/work/v1"
 )
 
@@ -63,6 +64,7 @@ func init() {
 
 	utilruntime.Must(workv1.Install(scheme))
 	utilruntime.Must(clusterv1.Install(scheme))
+	utilruntime.Must(placementv1beta1.Install(scheme))
 }
 
 // nolint:gocyclo
@@ -205,6 +207,16 @@ func main() {
 					},
 				},
 				&dynamicscoringv1alpha1.DynamicScoringConfig{}: {
+					Namespaces: map[string]cache.Config{
+						controllerNamespace: {},
+					},
+				},
+				&placementv1beta1.Placement{}: {
+					Namespaces: map[string]cache.Config{
+						controllerNamespace: {},
+					},
+				},
+				&placementv1beta1.PlacementDecision{}: {
 					Namespaces: map[string]cache.Config{
 						controllerNamespace: {},
 					},
