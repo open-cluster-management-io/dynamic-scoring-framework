@@ -53,7 +53,7 @@ Hub controller pods have separate chart settings: `hubSetting.imagePullSecrets`,
 
 Set `hubSetting.skipPlacement: true` only when the `ClusterManagementAddOn` is configured to use a Placement managed elsewhere. The chart will not create its own Placement in that case.
 
-**NOTE**: Dynamic Scoring Framework uses two namespaces. The controllers run in the `open-cluster-management` namespace by default, and the DynamicScoringAgent runs in the `dynamic-scoring` namespace in each managed cluster by default. When installing Dynamic Scoring Framework, make sure to check the namespaces used in the installation and create DynamicScorer and DynamicScoringConfig resources in the same hub namespace as the controllers.
+**NOTE**: Dynamic Scoring Framework uses a hub controller namespace and an agent install namespace. The controllers run in `open-cluster-management` by default; the agent runs in `dynamic-scoring` by default, or in the namespace selected by the add-on framework's `AddOnDeploymentConfig`. The hub does not distribute scorer config until the `dynamic-scoring-framework` ManagedClusterAddOn exists and its `status.namespace` is populated. It places the ConfigMap in that reported namespace and makes the spoke's shared ManifestWork owned by the add-on, so removing the add-on also removes that work. Scorer Placement decisions select scorer summaries only; they do not install the agent. Create `DynamicScorer` and `DynamicScoringConfig` resources in the same hub namespace as the controllers.
 
 ## Setup Prometheus
 
@@ -202,7 +202,7 @@ kubectl apply -f samples/mydynamicscoringconfig.yaml -n open-cluster-management 
 
 **NOTE**: DynamicScoringConfig should be named ```dynamic-scoring-config``` and created in the same namespace where Dynamic Scoring Framework is installed on the hub cluster.
 
-After applying, the DynamicScoringConfig controller will create ConfigMaps in each managed cluster.
+After applying, the DynamicScoringConfig controller will create ConfigMaps in managed clusters that have an installed `dynamic-scoring-framework` add-on with a populated `status.namespace`. The ConfigMap is placed in the add-on install namespace (default: `dynamic-scoring`).
 
 ```bash
 $ kubectl get configmap dynamic-scoring-config -n dynamic-scoring --context kind-cluster1 -o=jsonpath='{$.data.summaries}'|jq

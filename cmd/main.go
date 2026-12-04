@@ -28,6 +28,7 @@ import (
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -42,11 +43,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"open-cluster-management.io/dynamic-scoring/internal/controller"
+	"open-cluster-management.io/dynamic-scoring/pkg/common"
 
 	dynamicscoringv1alpha1 "open-cluster-management.io/dynamic-scoring/api/v1alpha1"
 	// +kubebuilder:scaffold:imports
 
-	clusterv1 "open-cluster-management.io/api/cluster/v1"
+	addonapiv1beta1 "open-cluster-management.io/api/addon/v1beta1"
+	placementv1beta1 "open-cluster-management.io/api/cluster/v1beta1"
 	workv1 "open-cluster-management.io/api/work/v1"
 )
 
@@ -62,7 +65,8 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 
 	utilruntime.Must(workv1.Install(scheme))
-	utilruntime.Must(clusterv1.Install(scheme))
+	utilruntime.Must(placementv1beta1.Install(scheme))
+	utilruntime.Must(addonapiv1beta1.Install(scheme))
 }
 
 // nolint:gocyclo
@@ -209,6 +213,33 @@ func main() {
 						controllerNamespace: {},
 					},
 				},
+				&placementv1beta1.Placement{}: {
+					Namespaces: map[string]cache.Config{
+						controllerNamespace: {},
+					},
+				},
+				&placementv1beta1.PlacementDecision{}: {
+					Namespaces: map[string]cache.Config{
+						controllerNamespace: {},
+					},
+				},
+				// ManagedClusterAddOns live in each managed cluster's namespace.
+				// The manager only ever reads the DSF add-on, so the informer is
+				// scoped to its fixed name instead of caching every add-on in
+				// every cluster namespace.
+				//
+				// WARNING: this scopes the shared manager cache, not just a
+				// watch. The cached client (mgr.GetClient()) only contains
+				// add-ons named common.DynamicScoringAddonName: a List returns
+				// only DSF add-ons, and a Get of any other add-on returns
+				// NotFound. Do not reuse this cache for other
+				// ManagedClusterAddOns; read them through mgr.GetAPIReader() or
+				// a dedicated uncached client instead. This only narrows what
+				// is cached and watched; it does not change the controller's
+				// RBAC, which still permits listing all add-ons.
+				&addonapiv1beta1.ManagedClusterAddOn{}: {
+					Field: fields.OneTermEqualSelector("metadata.name", common.DynamicScoringAddonName),
+				},
 			},
 		},
 		Metrics:                metricsServerOptions,
@@ -242,10 +273,10 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.DynamicScoringConfigReconciler{
-		Client:    mgr.GetClient(),
-		Scheme:    mgr.GetScheme(),
-		Namespace: controllerNamespace,
-		APIReader: mgr.GetAPIReader(),
+		Client:             mgr.GetClient(),
+		Scheme:             mgr.GetScheme(),
+		Namespace:          controllerNamespace,
+		ManifestWorkReader: mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "DynamicScoringConfig")
 		os.Exit(1)

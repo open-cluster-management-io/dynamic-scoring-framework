@@ -198,7 +198,7 @@ func (o *AgentOptions) RunAgent(ctx context.Context, kubeconfig *rest.Config) er
 	dynamicScoringConfigMapInformerFactory := informers.NewSharedInformerFactoryWithOptions(
 		spokeKubeClient,
 		10*time.Minute,
-		informers.WithNamespace(common.DynamicScoringNamespace),
+		informers.WithNamespace(o.AddonNamespace),
 		informers.WithTweakListOptions(func(options *metav1.ListOptions) {
 			options.FieldSelector = fields.OneTermEqualSelector("metadata.name", common.DynamicScoringConfigName).String()
 		}),
@@ -356,7 +356,7 @@ func (c *agentController) sync(ctx context.Context, syncCtx factory.SyncContext,
 		// The ConfigMap is the source of truth; a referenced Secret event only triggers its reconciliation.
 		// This ensures if a secret is updated/deleted/created, the corresponding scorer will be reconciled
 		// and the new secret will be fetched.
-		configMapKey := common.DynamicScoringNamespace + "/" + common.DynamicScoringConfigName
+		configMapKey := c.addonNamespace + "/" + common.DynamicScoringConfigName
 		return c.syncConfigMap(ctx, configMapKey)
 	}
 
@@ -380,7 +380,7 @@ func (c *agentController) syncConfigMap(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	if ns != common.DynamicScoringNamespace || name != common.DynamicScoringConfigName {
+	if ns != c.addonNamespace || name != common.DynamicScoringConfigName {
 		return nil
 	}
 

@@ -521,6 +521,50 @@ func TestSyncConfigMapClearsAuthWhenReferenceIsRemoved(t *testing.T) {
 	<-workerCtx.Done()
 }
 
+func TestSyncConfigMapUsesCustomAddonNamespace(t *testing.T) {
+	const namespace = "custom-addon-namespace"
+	summary := common.ScorerSummary{
+		ScoreName:              "custom-score",
+		SourceEndpointAuthName: "auth-secret",
+		SourceEndpointAuthKey:  "token",
+		ScoringInterval:        3600,
+	}
+	data, err := json.Marshal([]common.ScorerSummary{summary})
+	if err != nil {
+		t.Fatalf("marshal scorer summaries: %v", err)
+	}
+	configMap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: common.DynamicScoringConfigName, Namespace: namespace},
+		Data:       map[string]string{"summaries": string(data)},
+	}
+	client := fake.NewSimpleClientset(configMap)
+	factory := informers.NewSharedInformerFactoryWithOptions(
+		client, 0, informers.WithNamespace(namespace),
+	)
+	configMaps := factory.Core().V1().ConfigMaps()
+	if err := configMaps.Informer().GetIndexer().Add(configMap); err != nil {
+		t.Fatalf("add custom namespace ConfigMap to informer cache: %v", err)
+	}
+	controller, _ := newAgentController(
+		nil, client, nil, configMaps, factory.Core().V1().Secrets(),
+		"cluster-a", "addon-a", namespace,
+	)
+
+	defaultConfigMapKey := common.DynamicScoringNamespace + "/" + common.DynamicScoringConfigName
+	if err := controller.syncConfigMap(t.Context(), defaultConfigMapKey); err != nil {
+		t.Fatalf("sync ConfigMap in default namespace: %v", err)
+	}
+	if len(controller.referencedSecrets) != 0 {
+		t.Fatalf("default namespace ConfigMap was unexpectedly reconciled: %#v", controller.referencedSecrets)
+	}
+	if err := controller.syncConfigMap(t.Context(), namespace+"/"+common.DynamicScoringConfigName); err != nil {
+		t.Fatalf("sync ConfigMap in add-on namespace: %v", err)
+	}
+	if _, ok := controller.referencedSecrets["auth-secret"]; !ok {
+		t.Fatal("ConfigMap in the custom add-on namespace was not reconciled")
+	}
+}
+
 func TestStopScoringWorkerClearsAuthAndScoreMetric(t *testing.T) {
 	const scoreName = "secret-refresh-stop-test"
 	labels := []string{"cluster-a", "node-a", "", "", "", "", "", "", scoreName}
