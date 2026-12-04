@@ -59,6 +59,11 @@ const dsFinalizer = "dynamic-scoring.open-cluster-management.io/dynamic-scoring-
 
 type selectedClusters map[string]struct{}
 
+// scorerPlacementRefIndex is the cache field index used to find DynamicScorers
+// that reference a given Placement, so Placement/PlacementDecision event
+// handling does not list and scan every DynamicScorer.
+const scorerPlacementRefIndex = "spec.placementRef.name"
+
 // +kubebuilder:rbac:groups=work.open-cluster-management.io,resources=manifestworks,verbs=create
 // +kubebuilder:rbac:groups=work.open-cluster-management.io,resources=manifestworks,resourceNames=dynamic-scoring-config-manifestwork,verbs=get;update;delete
 // +kubebuilder:rbac:groups=addon.open-cluster-management.io,resources=managedclusteraddons,verbs=get;list;watch
@@ -67,6 +72,7 @@ type selectedClusters map[string]struct{}
 // +kubebuilder:rbac:groups=dynamic-scoring.open-cluster-management.io,resources=dynamicscoringconfigs,verbs=get;list;watch;update,namespace=system
 // +kubebuilder:rbac:groups=dynamic-scoring.open-cluster-management.io,resources=dynamicscoringconfigs/finalizers,verbs=update,namespace=system
 
+// nolint:gocyclo
 func (r *DynamicScoringConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	_ = logf.FromContext(ctx)
 	if req.Namespace != r.Namespace {
@@ -236,6 +242,17 @@ func (r *DynamicScoringConfigReconciler) SetupWithManager(mgr ctrl.Manager) erro
 	if r.ManifestWorkReader == nil {
 		return fmt.Errorf("ManifestWork reader must be set")
 	}
+	// Register the placementRef index on the manager's DynamicScorer cache so
+	// Placement/PlacementDecision event handling can look up only the scorers
+	// that reference the event's Placement instead of listing them all.
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(),
+		&dynamicscoringv1alpha1.DynamicScorer{},
+		scorerPlacementRefIndex,
+		dynamicScorerPlacementRefIndex,
+	); err != nil {
+		return fmt.Errorf("registering %q index on DynamicScorer: %w", scorerPlacementRefIndex, err)
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&dynamicscoringv1alpha1.DynamicScoringConfig{}).
 		Named("dynamicscoringconfig").
@@ -285,50 +302,73 @@ func (r *DynamicScoringConfigReconciler) enqueueConfigForNamespacedObject() hand
 }
 
 func (r *DynamicScoringConfigReconciler) enqueueConfigForPlacement() handler.EventHandler {
-	return handler.EnqueueRequestsFromMapFunc(
-		func(ctx context.Context, obj client.Object) []ctrl.Request {
-			if obj.GetNamespace() != r.Namespace {
-				return nil
-			}
-			if r.hasScorerReferencingPlacement(ctx, obj.GetName()) {
-				return []ctrl.Request{r.configRequest()}
-			}
-			return nil
-		},
-	)
+	return handler.EnqueueRequestsFromMapFunc(r.mapConfigRequestForPlacement)
+}
+
+// mapConfigRequestForPlacement maps Placement events to the singleton config
+// request, but only when a DynamicScorer references the Placement and the
+// event is in the controller namespace.
+func (r *DynamicScoringConfigReconciler) mapConfigRequestForPlacement(ctx context.Context, obj client.Object) []ctrl.Request {
+	if obj.GetNamespace() != r.Namespace {
+		return nil
+	}
+	if r.hasScorerReferencingPlacement(ctx, obj.GetName()) {
+		return []ctrl.Request{r.configRequest()}
+	}
+	return nil
 }
 
 func (r *DynamicScoringConfigReconciler) enqueueConfigForPlacementDecision() handler.EventHandler {
-	return handler.EnqueueRequestsFromMapFunc(
-		func(ctx context.Context, obj client.Object) []ctrl.Request {
-			if obj.GetNamespace() != r.Namespace {
-				return nil
-			}
-			placementName := obj.GetLabels()[placementv1beta1.PlacementLabel]
-			if placementName == "" {
-				return nil
-			}
-			if r.hasScorerReferencingPlacement(ctx, placementName) {
-				return []ctrl.Request{r.configRequest()}
-			}
-			return nil
-		},
-	)
+	return handler.EnqueueRequestsFromMapFunc(r.mapConfigRequestForPlacementDecision)
 }
 
+// mapConfigRequestForPlacementDecision maps PlacementDecision events to the
+// singleton config request, but only when a DynamicScorer references the
+// Placement named by the decision's label and the event is in the controller
+// namespace.
+func (r *DynamicScoringConfigReconciler) mapConfigRequestForPlacementDecision(ctx context.Context, obj client.Object) []ctrl.Request {
+	if obj.GetNamespace() != r.Namespace {
+		return nil
+	}
+	placementName := obj.GetLabels()[placementv1beta1.PlacementLabel]
+	if placementName == "" {
+		return nil
+	}
+	if r.hasScorerReferencingPlacement(ctx, placementName) {
+		return []ctrl.Request{r.configRequest()}
+	}
+	return nil
+}
+
+// dynamicScorerPlacementRefIndex extracts the referenced Placement name from a
+// DynamicScorer for the scorerPlacementRefIndex cache field index.
+func dynamicScorerPlacementRefIndex(obj client.Object) []string {
+	scorer, ok := obj.(*dynamicscoringv1alpha1.DynamicScorer)
+	if !ok || scorer.Spec.PlacementRef == nil {
+		return nil
+	}
+	return []string{scorer.Spec.PlacementRef.Name}
+}
+
+// hasScorerReferencingPlacement reports whether any DynamicScorer in the
+// controller namespace references the named Placement, using the
+// scorerPlacementRefIndex cache field index so only matching scorers are
+// returned.
 func (r *DynamicScoringConfigReconciler) hasScorerReferencingPlacement(ctx context.Context, placementName string) bool {
+	if placementName == "" {
+		return false
+	}
 	var scorers dynamicscoringv1alpha1.DynamicScorerList
-	if err := r.List(ctx, &scorers, client.InNamespace(r.Namespace)); err != nil {
+	if err := r.List(ctx, &scorers,
+		client.InNamespace(r.Namespace),
+		client.MatchingFields{scorerPlacementRefIndex: placementName},
+	); err != nil {
 		klog.ErrorS(err, "Failed to list DynamicScorers for Placement", "namespace", r.Namespace)
-		// Reconcile anyway so the controller can surface and retry transient read errors.
+		// Fail-safe: reconcile anyway so the controller surfaces and retries
+		// transient read/index errors instead of silently missing updates.
 		return true
 	}
-	for _, scorer := range scorers.Items {
-		if scorer.Spec.PlacementRef != nil && scorer.Spec.PlacementRef.Name == placementName {
-			return true
-		}
-	}
-	return false
+	return len(scorers.Items) > 0
 }
 
 func (r *DynamicScoringConfigReconciler) configRequest() ctrl.Request {

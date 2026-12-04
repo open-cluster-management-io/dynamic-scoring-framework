@@ -895,6 +895,84 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 		})
 	})
 
+	Context("placement event mapping", func() {
+		newPlacementMappingReconciler := func() *DynamicScoringConfigReconciler {
+			scheme := runtime.NewScheme()
+			Expect(corev1.AddToScheme(scheme)).To(Succeed())
+			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
+
+			placed := validSummaryScorer("placed")
+			placed.Namespace = hubNamespace
+			placed.Spec.PlacementRef = &corev1.LocalObjectReference{Name: "selected"}
+			legacy := validSummaryScorer("legacy")
+			legacy.Namespace = hubNamespace
+
+			// The fake client needs the field index registered for
+			// client.MatchingFields queries to work, mirroring the index the
+			// manager registers in SetupWithManager.
+			kubeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithIndex(&dynamicscoringv1alpha1.DynamicScorer{}, scorerPlacementRefIndex, dynamicScorerPlacementRefIndex).
+				WithObjects(&placed, &legacy).
+				Build()
+			return &DynamicScoringConfigReconciler{
+				Client: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
+			}
+		}
+
+		It("finds scorers referencing a Placement through the cache field index", func(ctx SpecContext) {
+			reconciler := newPlacementMappingReconciler()
+
+			Expect(reconciler.hasScorerReferencingPlacement(ctx, "selected")).To(BeTrue())
+			Expect(reconciler.hasScorerReferencingPlacement(ctx, "other")).To(BeFalse())
+			Expect(reconciler.hasScorerReferencingPlacement(ctx, "")).To(BeFalse())
+		})
+
+		It("maps Placement events to the config request only for referenced placements", func(ctx SpecContext) {
+			reconciler := newPlacementMappingReconciler()
+			expectedRequest := []ctrl.Request{{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}}}
+
+			Expect(reconciler.mapConfigRequestForPlacement(ctx, &placementv1beta1.Placement{ObjectMeta: metav1.ObjectMeta{
+				Name: "selected", Namespace: hubNamespace,
+			}})).To(Equal(expectedRequest))
+
+			Expect(reconciler.mapConfigRequestForPlacement(ctx, &placementv1beta1.Placement{ObjectMeta: metav1.ObjectMeta{
+				Name: "other", Namespace: hubNamespace,
+			}})).To(BeNil())
+
+			Expect(reconciler.mapConfigRequestForPlacement(ctx, &placementv1beta1.Placement{ObjectMeta: metav1.ObjectMeta{
+				Name: "selected", Namespace: "other-namespace",
+			}})).To(BeNil())
+		})
+
+		It("maps PlacementDecision events to the config request only for referenced placements", func(ctx SpecContext) {
+			reconciler := newPlacementMappingReconciler()
+			expectedRequest := []ctrl.Request{{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}}}
+
+			labeled := &placementv1beta1.PlacementDecision{ObjectMeta: metav1.ObjectMeta{
+				Name: "selected-1", Namespace: hubNamespace,
+				Labels: map[string]string{placementv1beta1.PlacementLabel: "selected"},
+			}}
+			Expect(reconciler.mapConfigRequestForPlacementDecision(ctx, labeled)).To(Equal(expectedRequest))
+
+			unlabeled := &placementv1beta1.PlacementDecision{ObjectMeta: metav1.ObjectMeta{
+				Name: "selected-2", Namespace: hubNamespace,
+			}}
+			Expect(reconciler.mapConfigRequestForPlacementDecision(ctx, unlabeled)).To(BeNil())
+		})
+
+		It("fails safe and reconciles when listing scorers through the index fails", func(ctx SpecContext) {
+			reconciler := newPlacementMappingReconciler()
+			reconciler.Client = rejectDynamicScorerListClient{Client: reconciler.Client}
+
+			Expect(reconciler.hasScorerReferencingPlacement(ctx, "selected")).To(BeTrue())
+		})
+	})
+
 	Context("endpoint helpers", func() {
 		It("builds source endpoint from config URL", func() {
 			scorer := dynamicscoringv1alpha1.DynamicScorer{
@@ -1098,6 +1176,21 @@ type rejectMalformedPlacementClient struct {
 
 type rejectManagedClusterListClient struct {
 	client.Client
+}
+
+type rejectDynamicScorerListClient struct {
+	client.Client
+}
+
+func (c rejectDynamicScorerListClient) List(
+	ctx context.Context,
+	list client.ObjectList,
+	opts ...client.ListOption,
+) error {
+	if _, ok := list.(*dynamicscoringv1alpha1.DynamicScorerList); ok {
+		return fmt.Errorf("injected DynamicScorerList failure")
+	}
+	return c.Client.List(ctx, list, opts...)
 }
 
 func (c rejectManagedClusterListClient) List(
