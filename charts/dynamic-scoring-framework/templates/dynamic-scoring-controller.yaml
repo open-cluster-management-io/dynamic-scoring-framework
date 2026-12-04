@@ -194,12 +194,6 @@ rules:
   - list
   - watch
 - apiGroups:
-  - cluster.open-cluster-management.io
-  resources:
-  - managedclusters
-  verbs:
-  - list
-- apiGroups:
   - work.open-cluster-management.io
   resources:
   - manifestworks

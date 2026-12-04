@@ -55,7 +55,7 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			}
 			kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(config).Build()
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: kubeClient, ManagedClusterReader: kubeClient, ManifestWorkReader: kubeClient, Namespace: "controller-namespace",
+				Client: kubeClient, ManifestWorkReader: kubeClient, Namespace: "controller-namespace",
 			}
 
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
@@ -73,20 +73,18 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 		It("waits for the ManagedClusterAddOn and its install namespace before distributing config", func(ctx SpecContext) {
 			scheme := runtime.NewScheme()
 			Expect(corev1.AddToScheme(scheme)).To(Succeed())
-			Expect(clusterv1.Install(scheme)).To(Succeed())
 			Expect(addonapiv1beta1.Install(scheme)).To(Succeed())
 			Expect(workv1.Install(scheme)).To(Succeed())
 			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
-			cluster := &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}}
 			config := &dynamicscoringv1alpha1.DynamicScoringConfig{ObjectMeta: metav1.ObjectMeta{
 				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
 			}}
 			scorer := validSummaryScorer("wait-for-addon")
 			scorer.Namespace = hubNamespace
 			kubeClient := fake.NewClientBuilder().WithScheme(scheme).
-				WithObjects(cluster, config, &scorer).Build()
+				WithObjects(config, &scorer).Build()
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: kubeClient, ManagedClusterReader: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
+				Client: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
 			}
 			request := ctrl.Request{NamespacedName: types.NamespacedName{
 				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
@@ -123,12 +121,10 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 		It("keeps placed scorers and drops legacy scorers without deleting their shared ManifestWork", func(ctx SpecContext) {
 			scheme := runtime.NewScheme()
 			Expect(corev1.AddToScheme(scheme)).To(Succeed())
-			Expect(clusterv1.Install(scheme)).To(Succeed())
 			Expect(placementv1beta1.Install(scheme)).To(Succeed())
 			Expect(addonapiv1beta1.Install(scheme)).To(Succeed())
 			Expect(workv1.Install(scheme)).To(Succeed())
 			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
-			cluster := &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}}
 
 			placement := &placementv1beta1.Placement{
 				ObjectMeta: metav1.ObjectMeta{Name: "selected", Namespace: hubNamespace},
@@ -150,9 +146,9 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			addon := testManagedClusterAddon("cluster-a", "custom-addon-ns")
 			existingWork := buildConfigManifestWorkForAddon("cluster-a", "custom-addon-ns", addon, nil)
 			kubeClient := fake.NewClientBuilder().WithScheme(scheme).
-				WithObjects(cluster, addon, placement, decision, &placed, &legacy, &existingWork).Build()
+				WithObjects(addon, placement, decision, &placed, &legacy, &existingWork).Build()
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: kubeClient, ManagedClusterReader: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
+				Client: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
 			}
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
 				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
@@ -178,11 +174,61 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 		})
 	})
 
+	Context("add-on inventory", func() {
+		It("distributes only through DSF add-ons and ignores other add-ons in cluster namespaces", func(ctx SpecContext) {
+			scheme := runtime.NewScheme()
+			Expect(corev1.AddToScheme(scheme)).To(Succeed())
+			Expect(addonapiv1beta1.Install(scheme)).To(Succeed())
+			Expect(workv1.Install(scheme)).To(Succeed())
+			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
+
+			config := &dynamicscoringv1alpha1.DynamicScoringConfig{ObjectMeta: metav1.ObjectMeta{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}}
+			scorer := validSummaryScorer("inventory-scorer")
+			scorer.Namespace = hubNamespace
+			dsfAddon := testManagedClusterAddon("cluster-a", "custom-addon-ns")
+			otherAddon := testManagedClusterAddon("cluster-b", "other-addon-ns")
+			otherAddon.Name = "some-other-addon"
+			kubeClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(config, &scorer, dsfAddon, otherAddon).Build()
+			// Fail this reconciliation if it regresses to listing ManagedClusters;
+			// installed ManagedClusterAddOns are the cluster inventory.
+			cachedClient := rejectManagedClusterListClient{Client: kubeClient}
+			reconciler := &DynamicScoringConfigReconciler{
+				Client: cachedClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
+			}
+
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}})
+			Expect(err).NotTo(HaveOccurred())
+			expectScorerNamesInManifestWork(ctx, kubeClient, "cluster-a", "inventory-scorer")
+			Expect(kubeClient.Get(ctx, types.NamespacedName{
+				Name: common.ManifestWorkConfigMapName, Namespace: "cluster-b",
+			}, &workv1.ManifestWork{})).NotTo(Succeed())
+		})
+
+		It("maps DSF add-on events to the config request and ignores other add-ons", func() {
+			reconciler := &DynamicScoringConfigReconciler{Namespace: hubNamespace}
+
+			dsfAddon := testManagedClusterAddon("cluster-a", "custom-addon-ns")
+			Expect(reconciler.mapConfigRequestForAddon(context.Background(), dsfAddon)).To(Equal(
+				[]ctrl.Request{{NamespacedName: types.NamespacedName{
+					Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+				}}},
+			))
+
+			otherAddon := testManagedClusterAddon("cluster-b", "other-addon-ns")
+			otherAddon.Name = "some-other-addon"
+			Expect(reconciler.mapConfigRequestForAddon(context.Background(), otherAddon)).To(BeNil())
+		})
+	})
+
 	Context("deleting singleton config", func() {
 		It("releases its finalizer without waiting for an absent add-on's owned work to disappear", func(ctx SpecContext) {
 			scheme := runtime.NewScheme()
 			Expect(corev1.AddToScheme(scheme)).To(Succeed())
-			Expect(clusterv1.Install(scheme)).To(Succeed())
 			Expect(addonapiv1beta1.Install(scheme)).To(Succeed())
 			Expect(workv1.Install(scheme)).To(Succeed())
 			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
@@ -192,13 +238,12 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
 				Finalizers: []string{dsFinalizer}, DeletionTimestamp: &deletingAt,
 			}}
-			cluster := &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}}
 			owner := testManagedClusterAddon("cluster-a", "custom-addon-ns")
 			existingWork := buildConfigManifestWorkForAddon("cluster-a", "custom-addon-ns", owner, nil)
 			kubeClient := fake.NewClientBuilder().WithScheme(scheme).
-				WithObjects(config, cluster, &existingWork).Build()
+				WithObjects(config, &existingWork).Build()
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: kubeClient, ManagedClusterReader: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
+				Client: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
 			}
 
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
@@ -219,10 +264,9 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			}, &workv1.ManifestWork{})).To(Succeed())
 		})
 
-		It("does not retain the config finalizer when add-on garbage collection races a work update", func(ctx SpecContext) {
+		It("retains the config finalizer when add-on garbage collection races a work update, then releases it on retry", func(ctx SpecContext) {
 			scheme := runtime.NewScheme()
 			Expect(corev1.AddToScheme(scheme)).To(Succeed())
-			Expect(clusterv1.Install(scheme)).To(Succeed())
 			Expect(addonapiv1beta1.Install(scheme)).To(Succeed())
 			Expect(workv1.Install(scheme)).To(Succeed())
 			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
@@ -232,22 +276,35 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
 				Finalizers: []string{dsFinalizer}, DeletionTimestamp: &deletingAt,
 			}}
-			cluster := &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}}
 			addon := testManagedClusterAddon("cluster-a", "custom-addon-ns")
 			existingWork := buildConfigManifestWorkForAddon("cluster-a", "custom-addon-ns", addon, nil)
 			baseClient := fake.NewClientBuilder().WithScheme(scheme).
-				WithObjects(config, cluster, addon, &existingWork).Build()
+				WithObjects(config, addon, &existingWork).Build()
 			racingClient := &manifestWorkDeleteRaceClient{Client: baseClient}
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: racingClient, ManagedClusterReader: baseClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
+				Client: racingClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
 			}
 
-			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
+			request := ctrl.Request{NamespacedName: types.NamespacedName{
 				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
-			}})
-			Expect(err).NotTo(HaveOccurred())
+			}}
+			_, err := reconciler.Reconcile(ctx, request)
+			Expect(err).To(MatchError(ContainSubstring("failed to update ManifestWork for cluster cluster-a")))
 			Expect(racingClient.deleted).To(BeTrue())
 			actualConfig := &dynamicscoringv1alpha1.DynamicScoringConfig{}
+			Expect(baseClient.Get(ctx, types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}, actualConfig)).To(Succeed())
+			Expect(actualConfig.Finalizers).To(ContainElement(dsFinalizer))
+
+			// The raced deletion has completed. On retry, a missing work is the
+			// desired end state during config deletion, so the finalizer is released.
+			retryReconciler := &DynamicScoringConfigReconciler{
+				Client: baseClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
+			}
+			_, err = retryReconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			actualConfig = &dynamicscoringv1alpha1.DynamicScoringConfig{}
 			err = baseClient.Get(ctx, types.NamespacedName{
 				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
 			}, actualConfig)
@@ -261,7 +318,6 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 		It("removes the finalizer and retains only placed scorers", func(ctx SpecContext) {
 			scheme := runtime.NewScheme()
 			Expect(corev1.AddToScheme(scheme)).To(Succeed())
-			Expect(clusterv1.Install(scheme)).To(Succeed())
 			Expect(placementv1beta1.Install(scheme)).To(Succeed())
 			Expect(addonapiv1beta1.Install(scheme)).To(Succeed())
 			Expect(workv1.Install(scheme)).To(Succeed())
@@ -274,7 +330,6 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 					Finalizers: []string{dsFinalizer}, DeletionTimestamp: &deletingAt,
 				},
 			}
-			cluster := &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}}
 			placement := &placementv1beta1.Placement{
 				ObjectMeta: metav1.ObjectMeta{Name: "selected", Namespace: hubNamespace},
 			}
@@ -296,10 +351,10 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 				{Name: "legacy"}, {Name: "placed"},
 			})
 			kubeClient := fake.NewClientBuilder().WithScheme(scheme).
-				WithObjects(config, cluster, testManagedClusterAddon("cluster-a", "custom-addon-ns"),
+				WithObjects(config, testManagedClusterAddon("cluster-a", "custom-addon-ns"),
 					placement, decision, &placed, &legacy, &existingWork).Build()
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: kubeClient, ManagedClusterReader: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
+				Client: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
 			}
 
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
@@ -332,7 +387,6 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 		It("continues cleaning later clusters and retains the finalizer until a retry completes", func(ctx SpecContext) {
 			scheme := runtime.NewScheme()
 			Expect(corev1.AddToScheme(scheme)).To(Succeed())
-			Expect(clusterv1.Install(scheme)).To(Succeed())
 			Expect(placementv1beta1.Install(scheme)).To(Succeed())
 			Expect(addonapiv1beta1.Install(scheme)).To(Succeed())
 			Expect(workv1.Install(scheme)).To(Succeed())
@@ -344,10 +398,6 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 					Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
 					Finalizers: []string{dsFinalizer}, DeletionTimestamp: &deletingAt,
 				},
-			}
-			clusters := []runtime.Object{
-				&clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}},
-				&clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-b"}},
 			}
 			placement := &placementv1beta1.Placement{
 				ObjectMeta: metav1.ObjectMeta{Name: "selected", Namespace: hubNamespace},
@@ -380,13 +430,12 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 				testManagedClusterAddon("cluster-b", "dynamic-scoring"),
 				&clusterAWork, &clusterBWork,
 			}
-			objects = append(objects, clusters...)
 			baseClient := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objects...).Build()
 			failingClient := &manifestWorkUpdateFailureClient{
 				Client: baseClient, failNamespace: "cluster-a", fail: true,
 			}
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: failingClient, ManagedClusterReader: baseClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
+				Client: failingClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
 			}
 
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
@@ -421,6 +470,158 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			}
 			expectScorerNamesInManifestWork(ctx, baseClient, "cluster-a", "placed")
 			expectScorerNamesInManifestWork(ctx, baseClient, "cluster-b", "placed")
+		})
+	})
+
+	Context("installed add-on with a racing work deletion", func() {
+		It("requeues and recreates the ManifestWork when it disappears between read and update", func(ctx SpecContext) {
+			scheme := runtime.NewScheme()
+			Expect(corev1.AddToScheme(scheme)).To(Succeed())
+			Expect(addonapiv1beta1.Install(scheme)).To(Succeed())
+			Expect(workv1.Install(scheme)).To(Succeed())
+			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
+
+			config := &dynamicscoringv1alpha1.DynamicScoringConfig{ObjectMeta: metav1.ObjectMeta{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}}
+			scorer := validSummaryScorer("raced")
+			scorer.Namespace = hubNamespace
+			addon := testManagedClusterAddon("cluster-a", "custom-addon-ns")
+			existingWork := buildConfigManifestWorkForAddon("cluster-a", "custom-addon-ns", addon, nil)
+			baseClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(config, addon, &scorer, &existingWork).Build()
+			racingClient := &manifestWorkDeleteRaceClient{Client: baseClient}
+			reconciler := &DynamicScoringConfigReconciler{
+				Client: racingClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
+			}
+			request := ctrl.Request{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}}
+
+			_, err := reconciler.Reconcile(ctx, request)
+			Expect(err).To(MatchError(ContainSubstring("failed to update ManifestWork for cluster cluster-a")))
+			Expect(racingClient.deleted).To(BeTrue())
+
+			// The scheduled retry reads the now-missing work and recreates it,
+			// restoring configuration for the installed add-on.
+			retryReconciler := &DynamicScoringConfigReconciler{
+				Client: baseClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
+			}
+			_, err = retryReconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			expectScorerNamesInManifestWork(ctx, baseClient, "cluster-a", "raced")
+		})
+	})
+
+	Context("terminating add-on", func() {
+		It("skips work updates for deleting add-ons and recreates the work once the add-on is reinstalled", func(ctx SpecContext) {
+			scheme := runtime.NewScheme()
+			Expect(corev1.AddToScheme(scheme)).To(Succeed())
+			Expect(addonapiv1beta1.Install(scheme)).To(Succeed())
+			Expect(workv1.Install(scheme)).To(Succeed())
+			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
+
+			config := &dynamicscoringv1alpha1.DynamicScoringConfig{ObjectMeta: metav1.ObjectMeta{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}}
+			scorer := validSummaryScorer("reinstalled")
+			scorer.Namespace = hubNamespace
+			terminatingAddon := testManagedClusterAddon("cluster-a", "custom-addon-ns")
+			terminatingAddon.Finalizers = []string{"addon.example.com/hold"}
+			deletingAt := metav1.NewTime(time.Now())
+			terminatingAddon.DeletionTimestamp = &deletingAt
+			existingWork := buildConfigManifestWorkForAddon("cluster-a", "custom-addon-ns", terminatingAddon, nil)
+			baseClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(config, terminatingAddon, &scorer, &existingWork).Build()
+			trackingClient := &manifestWorkUpdateTrackingClient{Client: baseClient}
+			reconciler := &DynamicScoringConfigReconciler{
+				Client: trackingClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
+			}
+			request := ctrl.Request{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}}
+			workKey := types.NamespacedName{Name: common.ManifestWorkConfigMapName, Namespace: "cluster-a"}
+
+			_, err := reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(trackingClient.manifestWorkUpdates).To(Equal(0))
+			// The stale work is left untouched; garbage collection owns its cleanup.
+			Expect(baseClient.Get(ctx, workKey, &workv1.ManifestWork{})).To(Succeed())
+
+			// The add-on finishes terminating: clearing its finalizer completes
+			// the deletion (the fake client, like the API server, removes the
+			// object once its last finalizer is gone). Delete the stale work to
+			// simulate garbage collection removing the add-on's owned work; the
+			// add-on watch requeues the config and the next reconcile recreates
+			// the work.
+			storedAddon := &addonapiv1beta1.ManagedClusterAddOn{}
+			Expect(baseClient.Get(ctx, types.NamespacedName{
+				Name: common.DynamicScoringAddonName, Namespace: "cluster-a",
+			}, storedAddon)).To(Succeed())
+			storedAddon.Finalizers = nil
+			Expect(baseClient.Update(ctx, storedAddon)).To(Succeed())
+			staleWork := &workv1.ManifestWork{}
+			Expect(baseClient.Get(ctx, workKey, staleWork)).To(Succeed())
+			Expect(baseClient.Delete(ctx, staleWork)).To(Succeed())
+			freshAddon := testManagedClusterAddon("cluster-a", "custom-addon-ns")
+			Expect(baseClient.Create(ctx, freshAddon)).To(Succeed())
+
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			expectScorerNamesInManifestWork(ctx, baseClient, "cluster-a", "reinstalled")
+		})
+
+		It("retries a terminating stale ManifestWork before recreating it for a reinstalled add-on", func(ctx SpecContext) {
+			scheme := runtime.NewScheme()
+			Expect(corev1.AddToScheme(scheme)).To(Succeed())
+			Expect(addonapiv1beta1.Install(scheme)).To(Succeed())
+			Expect(workv1.Install(scheme)).To(Succeed())
+			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
+
+			config := &dynamicscoringv1alpha1.DynamicScoringConfig{ObjectMeta: metav1.ObjectMeta{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}}
+			scorer := validSummaryScorer("reinstalled")
+			scorer.Namespace = hubNamespace
+			replacementAddon := testManagedClusterAddon("cluster-a", "custom-addon-ns")
+			replacementAddon.UID = types.UID("replacement-uid-cluster-a")
+			staleAddon := testManagedClusterAddon("cluster-a", "custom-addon-ns")
+			staleWork := buildConfigManifestWorkForAddon("cluster-a", "custom-addon-ns", staleAddon, nil)
+			staleWork.Finalizers = []string{"manifestwork.example.com/hold"}
+			baseClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(config, replacementAddon, &scorer, &staleWork).Build()
+			workKey := types.NamespacedName{Name: common.ManifestWorkConfigMapName, Namespace: "cluster-a"}
+			workToDelete := &workv1.ManifestWork{}
+			Expect(baseClient.Get(ctx, workKey, workToDelete)).To(Succeed())
+			Expect(baseClient.Delete(ctx, workToDelete)).To(Succeed())
+
+			trackingClient := &manifestWorkUpdateTrackingClient{Client: baseClient}
+			reconciler := &DynamicScoringConfigReconciler{
+				Client: trackingClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
+			}
+			request := ctrl.Request{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}}
+
+			_, err := reconciler.Reconcile(ctx, request)
+			Expect(err).To(MatchError(ContainSubstring("ManifestWork cluster-a/" + common.ManifestWorkConfigMapName + " is terminating")))
+			Expect(trackingClient.manifestWorkUpdates).To(BeZero())
+			terminatingWork := &workv1.ManifestWork{}
+			Expect(baseClient.Get(ctx, workKey, terminatingWork)).To(Succeed())
+			Expect(terminatingWork.DeletionTimestamp.IsZero()).To(BeFalse())
+
+			// Simulate garbage collection finishing the old work after its finalizer
+			// is removed. The retry can then create a fresh work for the replacement.
+			terminatingWork.Finalizers = nil
+			Expect(baseClient.Update(ctx, terminatingWork)).To(Succeed())
+			Expect(baseClient.Get(ctx, workKey, &workv1.ManifestWork{})).To(HaveOccurred())
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			expectScorerNamesInManifestWork(ctx, baseClient, "cluster-a", "reinstalled")
+			actualWork := &workv1.ManifestWork{}
+			Expect(baseClient.Get(ctx, workKey, actualWork)).To(Succeed())
+			Expect(actualWork.OwnerReferences).To(HaveLen(1))
+			Expect(actualWork.OwnerReferences[0].UID).To(Equal(replacementAddon.UID))
 		})
 	})
 
@@ -463,11 +664,9 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 		It("does not update an unchanged ManifestWork with serialized Raw manifests", func(ctx SpecContext) {
 			scheme := runtime.NewScheme()
 			Expect(corev1.AddToScheme(scheme)).To(Succeed())
-			Expect(clusterv1.Install(scheme)).To(Succeed())
 			Expect(addonapiv1beta1.Install(scheme)).To(Succeed())
 			Expect(workv1.Install(scheme)).To(Succeed())
 			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
-			cluster := &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}}
 			addon := testManagedClusterAddon("cluster-a", "custom-addon-ns")
 			existing := buildConfigManifestWorkForAddon("cluster-a", "custom-addon-ns", addon, []common.ScorerSummary{})
 			existing.Spec.Workload.Manifests[0].Raw, _ = json.Marshal(existing.Spec.Workload.Manifests[0].Object)
@@ -475,7 +674,7 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			config := &dynamicscoringv1alpha1.DynamicScoringConfig{ObjectMeta: metav1.ObjectMeta{
 				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
 			}}
-			baseClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, addon, config, &existing).Build()
+			baseClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(addon, config, &existing).Build()
 			storedWork := &workv1.ManifestWork{}
 			Expect(baseClient.Get(ctx, types.NamespacedName{
 				Name: common.ManifestWorkConfigMapName, Namespace: "cluster-a",
@@ -485,7 +684,7 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			))).To(BeTrue(), "the fake client should preserve the equivalent serialized manifest")
 			trackingClient := &manifestWorkUpdateTrackingClient{Client: baseClient}
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: trackingClient, ManagedClusterReader: baseClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
+				Client: trackingClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
 			}
 
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
@@ -522,7 +721,6 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			Expect(workv1.Install(scheme)).To(Succeed())
 			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
 
-			cluster := &clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}}
 			placement := &placementv1beta1.Placement{
 				ObjectMeta: metav1.ObjectMeta{Name: "selected", Namespace: hubNamespace},
 			}
@@ -547,20 +745,21 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 				ObjectMeta: metav1.ObjectMeta{Name: common.DynamicScoringConfigName, Namespace: hubNamespace},
 			}
 			baseClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
-				cluster, testManagedClusterAddon("cluster-a", "custom-addon-ns"),
+				testManagedClusterAddon("cluster-a", "custom-addon-ns"),
 				placement, decision, &validPlaced, &malformed, &legacy, config,
 			).Build()
+			// The cached client rejects every ManagedClusterList read, so this
+			// test also fails if the reconciler reintroduces ManagedCluster
+			// listing instead of using the add-on inventory.
 			cachedClient := rejectManagedClusterListClient{Client: rejectMalformedPlacementClient{Client: baseClient}}
-			managedClusterReader := managedClusterListOnlyReader{Reader: baseClient}
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: cachedClient, ManagedClusterReader: &managedClusterReader, ManifestWorkReader: baseClient, Namespace: hubNamespace,
+				Client: cachedClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
 			}
 
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
 				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
 			}})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(managedClusterReader.managedClusterLists).To(Equal(1))
 			expectScorerNamesInManifestWork(ctx, baseClient, "cluster-a", "legacy", "valid-placed")
 		})
 
@@ -568,7 +767,6 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			ctx := context.Background()
 			scheme := runtime.NewScheme()
 			Expect(corev1.AddToScheme(scheme)).To(Succeed())
-			Expect(clusterv1.Install(scheme)).To(Succeed())
 			Expect(placementv1beta1.Install(scheme)).To(Succeed())
 			Expect(addonapiv1beta1.Install(scheme)).To(Succeed())
 			Expect(workv1.Install(scheme)).To(Succeed())
@@ -593,14 +791,9 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 						Labels: map[string]string{placementv1beta1.PlacementLabel: "selected"},
 					},
 					Status: placementv1beta1.PlacementDecisionStatus{Decisions: []placementv1beta1.ClusterDecision{
-						{ClusterName: "cluster-c"},
+						{ClusterName: "cluster-c"}, {ClusterName: "cluster-without-addon"},
 					}},
 				},
-			}
-			clusters := []runtime.Object{
-				&clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}},
-				&clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-b"}},
-				&clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster-c"}},
 			}
 			placed := validSummaryScorer("placement-scorer")
 			placed.Namespace = hubNamespace
@@ -614,7 +807,6 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			for _, decision := range decisions {
 				objects = append(objects, decision)
 			}
-			objects = append(objects, clusters...)
 			objects = append(objects,
 				testManagedClusterAddon("cluster-a", "custom-addon-ns"),
 				testManagedClusterAddon("cluster-b", "custom-addon-ns"),
@@ -625,13 +817,14 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 
 			selected, err := readSelectedClusters(ctx, reader, hubNamespace, "selected")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(selected).To(HaveLen(3))
+			Expect(selected).To(HaveLen(4))
 			Expect(selected).To(HaveKey("cluster-a"))
 			Expect(selected).To(HaveKey("cluster-b"))
 			Expect(selected).To(HaveKey("cluster-c"))
+			Expect(selected).To(HaveKey("cluster-without-addon"))
 
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: reader, ManagedClusterReader: reader, ManifestWorkReader: reader, Namespace: hubNamespace,
+				Client: reader, ManifestWorkReader: reader, Namespace: hubNamespace,
 			}
 			_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
 				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
@@ -640,6 +833,11 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			expectScorerNamesInManifestWork(ctx, reader, "cluster-a", "placement-scorer", "legacy-scorer")
 			expectScorerNamesInManifestWork(ctx, reader, "cluster-b", "placement-scorer", "legacy-scorer")
 			expectScorerNamesInManifestWork(ctx, reader, "cluster-c", "placement-scorer", "legacy-scorer")
+			// A selected cluster without the DSF add-on installed receives no
+			// work; the add-on list is the distribution inventory.
+			Expect(reader.Get(ctx, types.NamespacedName{
+				Name: common.ManifestWorkConfigMapName, Namespace: "cluster-without-addon",
+			}, &workv1.ManifestWork{})).NotTo(Succeed())
 
 			decisions[1].Status.Decisions = nil
 			Expect(reader.Update(ctx, decisions[1])).To(Succeed())
@@ -663,12 +861,9 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			selectedScorer := validSummaryScorer("placement-scorer")
 			selectedScorer.Spec.PlacementRef = &corev1.LocalObjectReference{Name: "selected"}
 			legacyScorer := validSummaryScorer("legacy-scorer")
-			clusters := []clusterv1.ManagedCluster{
-				{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"}},
-				{ObjectMeta: metav1.ObjectMeta{Name: "cluster-b"}},
-			}
+			clusterNames := []string{"cluster-a", "cluster-b"}
 			result := buildClusterToSummariesWithPlacements(
-				clusters,
+				clusterNames,
 				[]dynamicscoringv1alpha1.DynamicScorer{selectedScorer, legacyScorer},
 				buildMaskMap([]common.Mask{{ClusterName: "cluster-a", ScoreName: "score"}}),
 				map[string]selectedClusters{"selected": {"cluster-a": {}}},
@@ -682,7 +877,7 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 
 			updatedPlacement := map[string]selectedClusters{"selected": {"cluster-b": {}}}
 			afterDecisionChange := buildClusterToSummariesWithPlacements(
-				clusters, []dynamicscoringv1alpha1.DynamicScorer{selectedScorer},
+				clusterNames, []dynamicscoringv1alpha1.DynamicScorer{selectedScorer},
 				map[string]struct{}{}, updatedPlacement,
 				true,
 			)
@@ -691,7 +886,7 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			Expect(afterDecisionChange["cluster-b"][0].Name).To(Equal("placement-scorer"))
 
 			withoutConfig := buildClusterToSummariesWithPlacements(
-				clusters, []dynamicscoringv1alpha1.DynamicScorer{selectedScorer, legacyScorer},
+				clusterNames, []dynamicscoringv1alpha1.DynamicScorer{selectedScorer, legacyScorer},
 				map[string]struct{}{}, map[string]selectedClusters{"selected": {"cluster-a": {}}}, false,
 			)
 			Expect(withoutConfig["cluster-a"]).To(HaveLen(1))
@@ -911,35 +1106,9 @@ func (c rejectManagedClusterListClient) List(
 	opts ...client.ListOption,
 ) error {
 	if _, ok := list.(*clusterv1.ManagedClusterList); ok {
-		return fmt.Errorf("ManagedClusterList must use ManagedClusterReader")
+		return fmt.Errorf("controller must not list ManagedClusters; the installed add-on list is the cluster inventory")
 	}
 	return c.Client.List(ctx, list, opts...)
-}
-
-type managedClusterListOnlyReader struct {
-	client.Reader
-	managedClusterLists int
-}
-
-func (r *managedClusterListOnlyReader) List(
-	ctx context.Context,
-	list client.ObjectList,
-	opts ...client.ListOption,
-) error {
-	if _, ok := list.(*clusterv1.ManagedClusterList); !ok {
-		return fmt.Errorf("unexpected direct API List for %T", list)
-	}
-	r.managedClusterLists++
-	return r.Reader.List(ctx, list, opts...)
-}
-
-func (r *managedClusterListOnlyReader) Get(
-	context.Context,
-	client.ObjectKey,
-	client.Object,
-	...client.GetOption,
-) error {
-	return fmt.Errorf("unexpected direct API Get")
 }
 
 func (c rejectMalformedPlacementClient) Get(

@@ -208,14 +208,14 @@ placements:
 			if err := yaml.Unmarshal([]byte(managerRoleResource.Raw), &managerRole); err != nil {
 				t.Fatal(err)
 			}
-			var hasManagedClusterListRule, hasManifestWorkCreateRule, hasManifestWorkNamedRule bool
+			var hasManagedClusterRule, hasManifestWorkCreateRule, hasManifestWorkNamedRule bool
 			for _, rule := range managerRole.Rules {
 				if reflect.DeepEqual(rule.APIGroups, []string{"dynamic-scoring.open-cluster-management.io"}) {
 					t.Error("resource-controller ClusterRole must not grant cluster-wide access to DSF custom resources")
 				}
 				if reflect.DeepEqual(rule.APIGroups, []string{"cluster.open-cluster-management.io"}) &&
 					reflect.DeepEqual(rule.Resources, []string{"managedclusters"}) {
-					hasManagedClusterListRule = reflect.DeepEqual(rule.Verbs, []string{"list"})
+					hasManagedClusterRule = true
 				}
 				if reflect.DeepEqual(rule.APIGroups, []string{"work.open-cluster-management.io"}) &&
 					reflect.DeepEqual(rule.Resources, []string{"manifestworks"}) {
@@ -228,8 +228,9 @@ placements:
 					}
 				}
 			}
-			if !hasManagedClusterListRule {
-				t.Error("resource-controller ClusterRole must only list ManagedClusters")
+			if hasManagedClusterRule {
+				t.Error("resource-controller ClusterRole must not grant ManagedCluster access; " +
+					"the installed add-on list is the cluster inventory")
 			}
 			if !hasManifestWorkCreateRule || !hasManifestWorkNamedRule {
 				t.Error("ManifestWork read/update/delete permissions must target the DSF config work")

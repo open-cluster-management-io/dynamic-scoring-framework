@@ -38,7 +38,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	addonapiv1beta1 "open-cluster-management.io/api/addon/v1beta1"
-	clusterv1 "open-cluster-management.io/api/cluster/v1"
 	placementv1beta1 "open-cluster-management.io/api/cluster/v1beta1"
 	workv1 "open-cluster-management.io/api/work/v1"
 	dynamicscoringv1alpha1 "open-cluster-management.io/dynamic-scoring/api/v1alpha1"
@@ -50,12 +49,6 @@ type DynamicScoringConfigReconciler struct {
 	client.Client
 	Scheme    *runtime.Scheme
 	Namespace string
-	// ManagedClusterReader is used only to list ManagedClusters directly from
-	// the API server. RBAC grants this controller list but not watch on
-	// ManagedClusters. Listing through the cache would lazily start an informer
-	// that requires watch permission; without that watch, new clusters also
-	// would not trigger reconciliation.
-	ManagedClusterReader client.Reader
 	// ManifestWorkReader intentionally bypasses the manager cache for targeted
 	// ManifestWork lookups. ManifestWorks are not watched/cached, and the
 	// controller is not granted cluster-wide list/watch RBAC for them.
@@ -68,7 +61,6 @@ type selectedClusters map[string]struct{}
 
 // +kubebuilder:rbac:groups=work.open-cluster-management.io,resources=manifestworks,verbs=create
 // +kubebuilder:rbac:groups=work.open-cluster-management.io,resources=manifestworks,resourceNames=dynamic-scoring-config-manifestwork,verbs=get;update;delete
-// +kubebuilder:rbac:groups=cluster.open-cluster-management.io,resources=managedclusters,verbs=list
 // +kubebuilder:rbac:groups=addon.open-cluster-management.io,resources=managedclusteraddons,verbs=get;list;watch
 // +kubebuilder:rbac:groups=cluster.open-cluster-management.io,resources=placements,verbs=get;list;watch,namespace=system
 // +kubebuilder:rbac:groups=cluster.open-cluster-management.io,resources=placementdecisions,verbs=list;watch,namespace=system
@@ -131,12 +123,34 @@ func (r *DynamicScoringConfigReconciler) Reconcile(ctx context.Context, req ctrl
 		return ctrl.Result{}, err
 	}
 
-	// List ManagedClusters directly: the controller has list-only RBAC, and
-	// using the cache here would start an informer that also needs watch access.
-	var clusters clusterv1.ManagedClusterList
-	if err := r.ManagedClusterReader.List(ctx, &clusters); err != nil {
-		klog.ErrorS(err, "Failed to list ManagedClusters")
+	// The installed DSF add-ons are the cluster inventory. Each add-on lives
+	// in its managed cluster namespace and reports the agent install
+	// namespace in status.namespace. ManagedClusters are not read at all, so
+	// the controller needs no ManagedCluster RBAC, and add-on events requeue
+	// the config whenever the inventory or an install namespace changes.
+	var addonList addonapiv1beta1.ManagedClusterAddOnList
+	if err := r.List(ctx, &addonList); err != nil {
+		klog.ErrorS(err, "Failed to list ManagedClusterAddOns")
 		return ctrl.Result{}, err
+	}
+	installedDSFAddons := make([]addonapiv1beta1.ManagedClusterAddOn, 0, len(addonList.Items))
+	for _, addon := range addonList.Items {
+		if addon.Name != common.DynamicScoringAddonName {
+			continue
+		}
+		if !addon.DeletionTimestamp.IsZero() {
+			// The add-on is terminating, so garbage collection will remove its
+			// owned ManifestWork: writing or recreating the work now would only
+			// churn. A reinstalled add-on has no deletion timestamp, and the
+			// add-on watch requeues the config so the next reconcile recreates
+			// the work for it.
+			continue
+		}
+		installedDSFAddons = append(installedDSFAddons, addon)
+	}
+	clusterNames := make([]string, 0, len(installedDSFAddons))
+	for _, addon := range installedDSFAddons {
+		clusterNames = append(clusterNames, addon.Namespace)
 	}
 
 	// Build Placement membership separately for each referenced placement. Missing placements
@@ -166,28 +180,21 @@ func (r *DynamicScoringConfigReconciler) Reconcile(ctx context.Context, req ctrl
 
 	// Build summary per cluster from legacy configuration or scorer-specific Placement decisions.
 	clusterToSummaries := buildClusterToSummariesWithPlacements(
-		clusters.Items, scorerList.Items, maskMap, selectedClustersByPlacement, configExists,
+		clusterNames, scorerList.Items, maskMap, selectedClustersByPlacement, configExists,
 	)
 	klog.InfoS("Cluster to Summaries Mapping", "mapping", clusterToSummaries)
 
-	// update or create ManifestWork per cluster
+	// update or create ManifestWork per installed add-on. The add-on namespace
+	// is the managed cluster name and status.namespace is the agent install
+	// (ConfigMap) namespace.
 	var reconcileErrors []error
-	for _, cluster := range clusters.Items {
-		clusterName := cluster.Name
-		var addon addonapiv1beta1.ManagedClusterAddOn
-		if err := r.Get(ctx, client.ObjectKey{
-			Namespace: clusterName,
-			Name:      common.DynamicScoringAddonName,
-		}, &addon); err != nil {
-			if errors.IsNotFound(err) {
-				continue
-			}
-			reconcileErrors = append(reconcileErrors,
-				fmt.Errorf("failed to get ManagedClusterAddOn for cluster %s: %w", clusterName, err))
-			continue
-		}
+	for i := range installedDSFAddons {
+		addon := installedDSFAddons[i]
+		clusterName := addon.Namespace
 		if addon.Status.Namespace == "" {
-			// The agent install namespace is not known until the add-on reports it.
+			// The agent install namespace is not known until the add-on reports
+			// it. Skip the cluster; the add-on watch requeues the config once
+			// status.namespace is set.
 			continue
 		}
 		currentSummaries := clusterToSummaries[clusterName]
@@ -221,9 +228,6 @@ func (r *DynamicScoringConfigReconciler) SetupWithManager(mgr ctrl.Manager) erro
 	if r.Namespace == "" {
 		return fmt.Errorf("controller namespace must be set")
 	}
-	if r.ManagedClusterReader == nil {
-		return fmt.Errorf("ManagedCluster reader must be set")
-	}
 	if r.ManifestWorkReader == nil {
 		return fmt.Errorf("ManifestWork reader must be set")
 	}
@@ -250,14 +254,18 @@ func (r *DynamicScoringConfigReconciler) SetupWithManager(mgr ctrl.Manager) erro
 }
 
 func (r *DynamicScoringConfigReconciler) enqueueConfigForManagedClusterAddOn() handler.EventHandler {
-	return handler.EnqueueRequestsFromMapFunc(
-		func(_ context.Context, obj client.Object) []ctrl.Request {
-			if obj.GetName() != common.DynamicScoringAddonName {
-				return nil
-			}
-			return []ctrl.Request{r.configRequest()}
-		},
-	)
+	return handler.EnqueueRequestsFromMapFunc(r.mapConfigRequestForAddon)
+}
+
+// mapConfigRequestForAddon maps add-on events to the singleton config request.
+// Add-ons with other names are ignored. Events fire for every add-on change,
+// including status updates that set status.namespace, so Reconcile retries
+// clusters it previously skipped for lacking an install namespace.
+func (r *DynamicScoringConfigReconciler) mapConfigRequestForAddon(_ context.Context, obj client.Object) []ctrl.Request {
+	if obj.GetName() != common.DynamicScoringAddonName {
+		return nil
+	}
+	return []ctrl.Request{r.configRequest()}
 }
 
 func (r *DynamicScoringConfigReconciler) enqueueConfigForNamespacedObject() handler.EventHandler {
@@ -373,15 +381,14 @@ func isValidURL(s string) bool {
 }
 
 func buildClusterToSummariesWithPlacements(
-	clusters []clusterv1.ManagedCluster,
+	clusterNames []string,
 	scorers []dynamicscoringv1alpha1.DynamicScorer,
 	maskMap map[string]struct{},
 	selectedClustersByPlacement map[string]selectedClusters,
 	configExists bool,
 ) map[string][]common.ScorerSummary {
-	clusterToSummaries := make(map[string][]common.ScorerSummary)
-	for _, cluster := range clusters {
-		clusterName := cluster.Name
+	clusterToSummaries := make(map[string][]common.ScorerSummary, len(clusterNames))
+	for _, clusterName := range clusterNames {
 		currentSummaries := []common.ScorerSummary{}
 
 		// build summaries for the cluster
@@ -593,39 +600,21 @@ func updateConfigManifestWork(
 		if !createIfMissing {
 			return nil
 		}
-		if err := c.Create(ctx, &manifest); err != nil {
-			if errors.IsAlreadyExists(err) {
-				// Another reconciler may have created the work since the read. Return
-				// the error so controller-runtime retries and reads the existing work.
-				return err
-			}
-			if errors.IsNotFound(err) {
-				return nil
-			}
-			klog.ErrorS(err, "Failed to create ManifestWork", "name", manifest.Name, "namespace", manifest.Namespace)
-			return err
-		}
-	} else if err == nil {
-		if manifestWorkMatches(existing, manifest) {
-			klog.InfoS("No change in scorer config ManifestWork, skipping update", "cluster", clusterName)
-			return nil
-		}
-
-		manifest.ResourceVersion = existing.ResourceVersion
-		if err := c.Update(ctx, &manifest); err != nil {
-			if errors.IsNotFound(err) {
-				// The add-on may have been deleted and garbage collection may have
-				// removed this work between the read and update.
-				return nil
-			}
-			klog.ErrorS(err, "Failed to update ManifestWork", "name", manifest.Name, "namespace", manifest.Namespace)
-			return err
-		}
-	} else {
-		klog.ErrorS(err, "Failed to get ManifestWork", "name", manifest.Name, "namespace", manifest.Namespace)
+		return c.Create(ctx, &manifest)
+	}
+	if err != nil {
 		return err
 	}
-	return nil
+	if !existing.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("ManifestWork %s/%s is terminating; retrying after deletion", existing.Namespace, existing.Name)
+	}
+	if manifestWorkMatches(existing, manifest) {
+		klog.InfoS("No change in scorer config ManifestWork, skipping update", "cluster", clusterName)
+		return nil
+	}
+
+	manifest.ResourceVersion = existing.ResourceVersion
+	return c.Update(ctx, &manifest)
 }
 
 func manifestWorkMatches(existing, desired workv1.ManifestWork) bool {

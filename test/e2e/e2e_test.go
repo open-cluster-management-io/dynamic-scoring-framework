@@ -648,6 +648,12 @@ spec:
 				"-o", "jsonpath={.status.namespace}",
 			)
 		}).WithTimeout(3 * time.Minute).WithPolling(2 * time.Second).Should(Equal(customAddonNamespace))
+		Eventually(func() string {
+			return kubectlJSONPath(
+				"get", "namespace", customAddonNamespace,
+				"-o", "jsonpath={.metadata.name}",
+			)
+		}).WithTimeout(3 * time.Minute).WithPolling(2 * time.Second).Should(Equal(customAddonNamespace))
 		_, err = utils.Run(exec.Command(
 			"kubectl", "rollout", "status", "deployment/dynamic-scoring-agent",
 			"--namespace", customAddonNamespace, "--timeout=5m",

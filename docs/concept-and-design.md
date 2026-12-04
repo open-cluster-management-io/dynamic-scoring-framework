@@ -129,8 +129,11 @@ Users of this framework implement (or select) a scoring API and register it with
 Registered APIs are distributed as ConfigMaps to managed clusters according to each
 DynamicScorer's targeting mode. Distribution starts after the
 `dynamic-scoring-framework` ManagedClusterAddOn exists and reports the agent install
-namespace in `status.namespace`. The hub controller places the ConfigMap in that
-namespace and creates one shared ManifestWork per spoke, owned by that ManagedClusterAddOn.
+namespace in `status.namespace`. The hub controller treats the installed
+`dynamic-scoring-framework` add-ons as its cluster inventory: it does not read
+`ManagedCluster` objects and needs no ManagedCluster permissions. The hub controller
+places the ConfigMap in the add-on's install namespace and creates one shared
+ManifestWork per spoke, owned by that ManagedClusterAddOn.
 Removing the add-on therefore garbage-collects its scorer-config work. Add-on lifecycle
 controls whether the agent is installed; scorer Placement decisions only control which
 summaries are included in its shared config.

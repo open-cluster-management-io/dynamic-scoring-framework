@@ -47,7 +47,6 @@ import (
 	// +kubebuilder:scaffold:imports
 
 	addonapiv1beta1 "open-cluster-management.io/api/addon/v1beta1"
-	clusterv1 "open-cluster-management.io/api/cluster/v1"
 	placementv1beta1 "open-cluster-management.io/api/cluster/v1beta1"
 	workv1 "open-cluster-management.io/api/work/v1"
 )
@@ -64,7 +63,6 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 
 	utilruntime.Must(workv1.Install(scheme))
-	utilruntime.Must(clusterv1.Install(scheme))
 	utilruntime.Must(placementv1beta1.Install(scheme))
 	utilruntime.Must(addonapiv1beta1.Install(scheme))
 }
@@ -258,11 +256,10 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.DynamicScoringConfigReconciler{
-		Client:               mgr.GetClient(),
-		Scheme:               mgr.GetScheme(),
-		Namespace:            controllerNamespace,
-		ManagedClusterReader: mgr.GetAPIReader(),
-		ManifestWorkReader:   mgr.GetAPIReader(),
+		Client:             mgr.GetClient(),
+		Scheme:             mgr.GetScheme(),
+		Namespace:          controllerNamespace,
+		ManifestWorkReader: mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "DynamicScoringConfig")
 		os.Exit(1)
