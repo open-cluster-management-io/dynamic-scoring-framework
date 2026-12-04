@@ -186,6 +186,14 @@ metadata:
   name: dynamic-scoring-framework-manager-role
 rules:
 - apiGroups:
+  - addon.open-cluster-management.io
+  resources:
+  - managedclusteraddons
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - cluster.open-cluster-management.io
   resources:
   - managedclusters

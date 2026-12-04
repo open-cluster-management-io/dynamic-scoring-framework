@@ -4,6 +4,7 @@ const (
 	DynamicScoringNamespace               = "dynamic-scoring"
 	DynamicScoringConfigName              = "dynamic-scoring-config"
 	ManifestWorkConfigMapName             = "dynamic-scoring-config-manifestwork"
+	DynamicScoringAddonName               = "dynamic-scoring-framework"
 	DynamicScoreName                      = "dynamic_score"
 	DynamicScoreRequestsCounterName       = "dynamic_scoring_requests_total"
 	DynamicScoreFetchSecondsCounterName   = "dynamic_scoring_fetch_seconds_total"

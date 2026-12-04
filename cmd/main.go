@@ -46,6 +46,7 @@ import (
 	dynamicscoringv1alpha1 "open-cluster-management.io/dynamic-scoring/api/v1alpha1"
 	// +kubebuilder:scaffold:imports
 
+	addonapiv1beta1 "open-cluster-management.io/api/addon/v1beta1"
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
 	placementv1beta1 "open-cluster-management.io/api/cluster/v1beta1"
 	workv1 "open-cluster-management.io/api/work/v1"
@@ -65,6 +66,7 @@ func init() {
 	utilruntime.Must(workv1.Install(scheme))
 	utilruntime.Must(clusterv1.Install(scheme))
 	utilruntime.Must(placementv1beta1.Install(scheme))
+	utilruntime.Must(addonapiv1beta1.Install(scheme))
 }
 
 // nolint:gocyclo
@@ -221,6 +223,8 @@ func main() {
 						controllerNamespace: {},
 					},
 				},
+				// ManagedClusterAddOns live in each managed cluster's namespace.
+				&addonapiv1beta1.ManagedClusterAddOn{}: {},
 			},
 		},
 		Metrics:                metricsServerOptions,

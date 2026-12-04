@@ -26,6 +26,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -36,6 +37,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	addonapiv1beta1 "open-cluster-management.io/api/addon/v1beta1"
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
 	placementv1beta1 "open-cluster-management.io/api/cluster/v1beta1"
 	workv1 "open-cluster-management.io/api/work/v1"
@@ -58,6 +60,7 @@ type selectedClusters map[string]struct{}
 // +kubebuilder:rbac:groups=work.open-cluster-management.io,resources=manifestworks,verbs=create
 // +kubebuilder:rbac:groups=work.open-cluster-management.io,resources=manifestworks,resourceNames=dynamic-scoring-config-manifestwork,verbs=get;update;delete
 // +kubebuilder:rbac:groups=cluster.open-cluster-management.io,resources=managedclusters,verbs=list
+// +kubebuilder:rbac:groups=addon.open-cluster-management.io,resources=managedclusteraddons,verbs=get;list;watch
 // +kubebuilder:rbac:groups=cluster.open-cluster-management.io,resources=placements,verbs=get;list;watch,namespace=system
 // +kubebuilder:rbac:groups=cluster.open-cluster-management.io,resources=placementdecisions,verbs=list;watch,namespace=system
 // +kubebuilder:rbac:groups=dynamic-scoring.open-cluster-management.io,resources=dynamicscoringconfigs,verbs=get;list;watch;update,namespace=system
@@ -161,8 +164,24 @@ func (r *DynamicScoringConfigReconciler) Reconcile(ctx context.Context, req ctrl
 	var reconcileErrors []error
 	for _, cluster := range clusters.Items {
 		clusterName := cluster.Name
+		var addon addonapiv1beta1.ManagedClusterAddOn
+		if err := r.APIReader.Get(ctx, client.ObjectKey{
+			Namespace: clusterName,
+			Name:      common.DynamicScoringAddonName,
+		}, &addon); err != nil {
+			if errors.IsNotFound(err) {
+				continue
+			}
+			reconcileErrors = append(reconcileErrors,
+				fmt.Errorf("failed to get ManagedClusterAddOn for cluster %s: %w", clusterName, err))
+			continue
+		}
+		if addon.Status.Namespace == "" {
+			// The agent install namespace is not known until the add-on reports it.
+			continue
+		}
 		currentSummaries := clusterToSummaries[clusterName]
-		err := updateConfigManifestWork(ctx, r.Client, r.APIReader, clusterName, currentSummaries)
+		err := updateConfigManifestWork(ctx, r.Client, r.APIReader, clusterName, addon, addon.Status.Namespace, currentSummaries, !configDeleting)
 		if err != nil {
 			klog.ErrorS(err, "Failed to update ManifestWork for cluster", "cluster", clusterName)
 			reconcileErrors = append(reconcileErrors, fmt.Errorf("failed to update ManifestWork for cluster %s: %w", clusterName, err))
@@ -211,7 +230,22 @@ func (r *DynamicScoringConfigReconciler) SetupWithManager(mgr ctrl.Manager) erro
 			&placementv1beta1.PlacementDecision{},
 			r.enqueueConfigForPlacementDecision(),
 		).
+		Watches(
+			&addonapiv1beta1.ManagedClusterAddOn{},
+			r.enqueueConfigForManagedClusterAddOn(),
+		).
 		Complete(r)
+}
+
+func (r *DynamicScoringConfigReconciler) enqueueConfigForManagedClusterAddOn() handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(
+		func(_ context.Context, obj client.Object) []ctrl.Request {
+			if obj.GetName() != common.DynamicScoringAddonName {
+				return nil
+			}
+			return []ctrl.Request{r.configRequest()}
+		},
+	)
 }
 
 func (r *DynamicScoringConfigReconciler) enqueueConfigForNamespacedObject() handler.EventHandler {
@@ -473,7 +507,12 @@ func buildClusterToSummariesWithPlacements(
 	return clusterToSummaries
 }
 
-func buildConfigManifestWork(clusterName string, scorerSummaryList []common.ScorerSummary) workv1.ManifestWork {
+func buildConfigManifestWorkForAddon(
+	clusterName string,
+	addonNamespace string,
+	addon *addonapiv1beta1.ManagedClusterAddOn,
+	scorerSummaryList []common.ScorerSummary,
+) workv1.ManifestWork {
 	summaryJSON, err := json.Marshal(scorerSummaryList)
 	if err != nil {
 		klog.ErrorS(err, "Failed to marshal summaries", "cluster", clusterName)
@@ -487,7 +526,7 @@ func buildConfigManifestWork(clusterName string, scorerSummaryList []common.Scor
 		},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      common.DynamicScoringConfigName,
-			Namespace: common.DynamicScoringNamespace,
+			Namespace: addonNamespace,
 		},
 		Data: map[string]string{
 			"summaries": string(summaryJSON),
@@ -511,43 +550,60 @@ func buildConfigManifestWork(clusterName string, scorerSummaryList []common.Scor
 			},
 		},
 	}
+	if addon != nil {
+		ownerReference := metav1.NewControllerRef(addon, schema.GroupVersionKind{
+			Group: addonapiv1beta1.GroupName, Version: addonapiv1beta1.GroupVersion.Version, Kind: "ManagedClusterAddOn",
+		})
+		// The add-on must be able to delete without waiting for ManifestWork
+		// finalizers; garbage collection can remove the dependent work afterward.
+		ownerReference.BlockOwnerDeletion = new(false)
+		manifest.OwnerReferences = []metav1.OwnerReference{
+			*ownerReference,
+		}
+	}
 	return manifest
 }
 
-func updateConfigManifestWork(ctx context.Context, c client.Client, reader client.Reader, clusterName string, currentSummaries []common.ScorerSummary) error {
-	manifest := buildConfigManifestWork(clusterName, currentSummaries)
+func updateConfigManifestWork(
+	ctx context.Context,
+	c client.Client,
+	reader client.Reader,
+	clusterName string,
+	addon addonapiv1beta1.ManagedClusterAddOn,
+	addonNamespace string,
+	currentSummaries []common.ScorerSummary,
+	createIfMissing bool,
+) error {
+	manifest := buildConfigManifestWorkForAddon(clusterName, addonNamespace, &addon, currentSummaries)
 	var existing workv1.ManifestWork
 	err := reader.Get(ctx, client.ObjectKeyFromObject(&manifest), &existing)
 	if errors.IsNotFound(err) {
+		if !createIfMissing {
+			return nil
+		}
 		if err := c.Create(ctx, &manifest); err != nil {
+			if errors.IsAlreadyExists(err) {
+				return updateConfigManifestWork(ctx, c, reader, clusterName, addon, addonNamespace, currentSummaries, createIfMissing)
+			}
+			if errors.IsNotFound(err) {
+				return nil
+			}
 			klog.ErrorS(err, "Failed to create ManifestWork", "name", manifest.Name, "namespace", manifest.Namespace)
 			return err
 		}
 	} else if err == nil {
-		// check for differences
-		var existingCM corev1.ConfigMap
-		for _, m := range existing.Spec.Workload.Manifests {
-			if err := json.Unmarshal(m.Raw, &existingCM); err == nil && existingCM.Name == common.DynamicScoringConfigName {
-				existingSummariesJSON := existingCM.Data["summaries"]
-				var existingSummaries []common.ScorerSummary
-				if err := json.Unmarshal([]byte(existingSummariesJSON), &existingSummaries); err != nil {
-					klog.ErrorS(err, "Failed to unmarshal existing summaries")
-					return err
-				}
-
-				klog.InfoS("Existing Summaries JSON", "data", existingSummaries)
-				klog.InfoS("Current Summaries JSON", "data", currentSummaries)
-
-				if reflect.DeepEqual(existingSummaries, currentSummaries) {
-					klog.InfoS("No change in summaries, skipping update", "cluster", clusterName)
-					return nil
-				}
-			}
+		if manifestWorkMatches(existing, manifest) {
+			klog.InfoS("No change in scorer config ManifestWork, skipping update", "cluster", clusterName)
+			return nil
 		}
 
-		// Differences found -> update
 		manifest.ResourceVersion = existing.ResourceVersion
 		if err := c.Update(ctx, &manifest); err != nil {
+			if errors.IsNotFound(err) {
+				// The add-on may have been deleted and garbage collection may have
+				// removed this work between the read and update.
+				return nil
+			}
 			klog.ErrorS(err, "Failed to update ManifestWork", "name", manifest.Name, "namespace", manifest.Namespace)
 			return err
 		}
@@ -556,6 +612,42 @@ func updateConfigManifestWork(ctx context.Context, c client.Client, reader clien
 		return err
 	}
 	return nil
+}
+
+func manifestWorkMatches(existing, desired workv1.ManifestWork) bool {
+	if !reflect.DeepEqual(existing.OwnerReferences, desired.OwnerReferences) ||
+		len(existing.Spec.Workload.Manifests) != len(desired.Spec.Workload.Manifests) {
+		return false
+	}
+	for i := range existing.Spec.Workload.Manifests {
+		existingObject, err := configMapFromManifest(existing.Spec.Workload.Manifests[i].RawExtension)
+		if err != nil {
+			return false
+		}
+		desiredObject, err := configMapFromManifest(desired.Spec.Workload.Manifests[i].RawExtension)
+		if err != nil {
+			return false
+		}
+		if !reflect.DeepEqual(existingObject, desiredObject) {
+			return false
+		}
+	}
+	return true
+}
+
+func configMapFromManifest(manifest runtime.RawExtension) (corev1.ConfigMap, error) {
+	var configMap corev1.ConfigMap
+	if manifest.Object != nil {
+		serialized, err := json.Marshal(manifest.Object)
+		if err != nil {
+			return configMap, err
+		}
+		return configMap, json.Unmarshal(serialized, &configMap)
+	}
+	if len(manifest.Raw) == 0 {
+		return configMap, fmt.Errorf("manifest has neither Object nor Raw content")
+	}
+	return configMap, json.Unmarshal(manifest.Raw, &configMap)
 }
 
 func getValidIncludeClusterName(scorer dynamicscoringv1alpha1.DynamicScorer) bool {

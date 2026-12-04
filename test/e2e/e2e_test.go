@@ -33,17 +33,47 @@ import (
 )
 
 const (
-	loopbackClusterName = "loopback"
-	hubNamespace        = "open-cluster-management"
-	addonNamespace      = "dynamic-scoring"
-	addonName           = "dynamic-scoring-framework"
-	helmReleaseName     = "dynamic-scoring-framework-e2e"
+	loopbackClusterName  = "loopback"
+	hubNamespace         = "open-cluster-management"
+	addonNamespace       = "dynamic-scoring"
+	customAddonNamespace = "custom-dynamic-scoring"
+	scorerNamespace      = "dsf-e2e-scorer"
+	addonName            = "dynamic-scoring-framework"
+	helmReleaseName      = "dynamic-scoring-framework-e2e"
 )
 
 var _ = Describe("Dynamic Scoring Framework chart", Ordered, func() {
 	BeforeAll(func() {
 		By("bootstrapping an OCM hub and registering it as a loopback managed cluster")
 		Expect(bootstrapOCM()).To(Succeed())
+
+		By("creating the shared mock scorer outside the add-on install namespaces")
+		_, err := utils.Run(exec.Command("kubectl", "create", "namespace", scorerNamespace))
+		Expect(err).NotTo(HaveOccurred(), "mock scorer namespace should be created")
+		DeferCleanup(func() {
+			_, err := utils.Run(exec.Command(
+				"kubectl", "delete", "namespace", scorerNamespace,
+				"--ignore-not-found", "--wait=true", "--timeout=2m",
+			))
+			Expect(err).NotTo(HaveOccurred(), "mock scorer namespace should be deleted")
+		})
+		response := `{"results":[{"metric":{},"score":42}]}`
+		_, err = utils.Run(exec.Command(
+			"kubectl", "create", "deployment", "dsf-e2e-scorer",
+			"--namespace", scorerNamespace, "--image", e2eMockScorerImage(),
+			"--", "/http-echo", "-listen=:8080", "-text="+response,
+		))
+		Expect(err).NotTo(HaveOccurred(), "mock scorer Deployment should be created")
+		_, err = utils.Run(exec.Command(
+			"kubectl", "expose", "deployment", "dsf-e2e-scorer", "--namespace", scorerNamespace,
+			"--name", "dsf-e2e-scorer", "--port=8080", "--target-port=8080",
+		))
+		Expect(err).NotTo(HaveOccurred(), "mock scorer Service should be created")
+		_, err = utils.Run(exec.Command(
+			"kubectl", "rollout", "status", "deployment/dsf-e2e-scorer",
+			"--namespace", scorerNamespace, "--timeout=5m",
+		))
+		Expect(err).NotTo(HaveOccurred(), "mock scorer should become ready")
 
 		By("creating the optional hub registry pull secret used by the spoke agent defaults")
 		Expect(createHubPullSecret()).To(Succeed())
@@ -136,25 +166,6 @@ var _ = Describe("Dynamic Scoring Framework chart", Ordered, func() {
 	})
 
 	It("sends a score from a mock scorer without Prometheus", func() {
-		By("deploying a static HTTP scorer in the loopback cluster")
-		response := `{"results":[{"metric":{},"score":42}]}`
-		_, err := utils.Run(exec.Command(
-			"kubectl", "create", "deployment", "dsf-e2e-scorer",
-			"--namespace", addonNamespace, "--image", e2eMockScorerImage(),
-			"--", "/http-echo", "-listen=:8080", "-text="+response,
-		))
-		Expect(err).NotTo(HaveOccurred(), "mock scorer Deployment should be created")
-		_, err = utils.Run(exec.Command(
-			"kubectl", "expose", "deployment", "dsf-e2e-scorer", "--namespace", addonNamespace,
-			"--name", "dsf-e2e-scorer", "--port=8080", "--target-port=8080",
-		))
-		Expect(err).NotTo(HaveOccurred(), "mock scorer Service should be created")
-		_, err = utils.Run(exec.Command(
-			"kubectl", "rollout", "status", "deployment/dsf-e2e-scorer",
-			"--namespace", addonNamespace, "--timeout=5m",
-		))
-		Expect(err).NotTo(HaveOccurred(), "mock scorer should become ready")
-
 		By("registering a scorer with no source data and an AddOnPlacementScore destination")
 		manifest := fmt.Sprintf(`apiVersion: dynamic-scoring.open-cluster-management.io/v1alpha1
 kind: DynamicScoringConfig
@@ -184,10 +195,10 @@ spec:
     params:
       name: e2e-static-score
       interval: 2
-`, hubNamespace, hubNamespace, addonNamespace, addonNamespace)
+`, hubNamespace, hubNamespace, scorerNamespace, scorerNamespace)
 		apply := exec.Command("kubectl", "apply", "-f", "-")
 		apply.Stdin = strings.NewReader(manifest)
-		_, err = utils.Run(apply)
+		_, err := utils.Run(apply)
 		Expect(err).NotTo(HaveOccurred(), "DynamicScorer should be applied")
 
 		By("waiting for the hub to mark the scorer active")
@@ -265,7 +276,7 @@ spec:
     params:
       name: e2e-placement-score
       interval: 2
-`, hubNamespace, hubNamespace, addonNamespace, addonNamespace)
+`, hubNamespace, hubNamespace, scorerNamespace, scorerNamespace)
 		apply := exec.Command("kubectl", "apply", "-f", "-")
 		apply.Stdin = strings.NewReader(manifest)
 		_, err = utils.Run(apply)
@@ -383,8 +394,8 @@ spec:
     params:
       name: e2e-mixed-placed-score
       interval: 2
-`, hubNamespace, hubNamespace, addonNamespace, addonNamespace,
-			hubNamespace, addonNamespace, addonNamespace)
+`, hubNamespace, hubNamespace, scorerNamespace, scorerNamespace,
+			hubNamespace, scorerNamespace, scorerNamespace)
 		apply = exec.Command("kubectl", "apply", "-f", "-")
 		apply.Stdin = strings.NewReader(scorersManifest)
 		_, err = utils.Run(apply)
@@ -418,7 +429,7 @@ spec:
 		_, err = utils.Run(apply)
 		Expect(err).NotTo(HaveOccurred())
 		Eventually(func() []string {
-			return manifestWorkScorerNames(loopbackClusterName)
+			return manifestWorkScorerNames()
 		}).WithTimeout(time.Minute).WithPolling(time.Second).
 			Should(ConsistOf("e2e-static-scorer", "e2e-mixed-legacy", "e2e-mixed-placed"))
 
@@ -452,7 +463,7 @@ spec:
 			)
 		}).WithTimeout(30 * time.Second).WithPolling(time.Second).Should(Equal("42"))
 		Eventually(func() []string {
-			return manifestWorkScorerNames(loopbackClusterName)
+			return manifestWorkScorerNames()
 		}).WithTimeout(time.Minute).WithPolling(time.Second).
 			Should(ConsistOf("e2e-static-scorer", "e2e-mixed-placed"))
 
@@ -463,7 +474,7 @@ spec:
 		))
 		Expect(err).NotTo(HaveOccurred())
 		Eventually(func() []string {
-			return manifestWorkScorerNames(loopbackClusterName)
+			return manifestWorkScorerNames()
 		}).WithTimeout(time.Minute).WithPolling(time.Second).
 			Should(ConsistOf("e2e-mixed-placed"))
 		Eventually(func() string {
@@ -594,6 +605,124 @@ spec:
 			Should(BeNumerically(">", beforeScoringAfterScoringRefRemoval))
 		Eventually(lastAuthObservation).WithArguments("scoring").WithTimeout(45 * time.Second).WithPolling(time.Second).
 			Should(ContainSubstring(authObservation("scoring", "")))
+	})
+
+	It("distributes config to a custom AddOnDeploymentConfig namespace and garbage-collects add-on work", func() {
+		defer func() {
+			for _, args := range [][]string{
+				{"delete", "dynamicscorer", "e2e-custom-namespace-scorer", "--namespace", hubNamespace, "--ignore-not-found"},
+				{"delete", "addondeploymentconfig", "e2e-custom-agent-config", "--namespace", hubNamespace, "--ignore-not-found"},
+			} {
+				_, _ = utils.Run(exec.Command("kubectl", args...))
+			}
+		}()
+
+		By("creating an AddOnDeploymentConfig that selects a custom agent namespace")
+		config := fmt.Sprintf(`apiVersion: addon.open-cluster-management.io/v1beta1
+kind: AddOnDeploymentConfig
+metadata:
+  name: e2e-custom-agent-config
+  namespace: %s
+spec:
+  agentInstallNamespace: %s
+`, hubNamespace, customAddonNamespace)
+		apply := exec.Command("kubectl", "apply", "-f", "-")
+		apply.Stdin = strings.NewReader(config)
+		_, err := utils.Run(apply)
+		Expect(err).NotTo(HaveOccurred())
+		patch := fmt.Sprintf(
+			`{"spec":{"configs":[{"group":"addon.open-cluster-management.io",`+
+				`"resource":"addondeploymentconfigs","namespace":%q,"name":"e2e-custom-agent-config"}]}}`,
+			hubNamespace,
+		)
+		_, err = utils.Run(exec.Command(
+			"kubectl", "patch", "managedclusteraddon", addonName, "--namespace", loopbackClusterName,
+			"--type=merge", "--patch", patch,
+		))
+		Expect(err).NotTo(HaveOccurred())
+
+		By("waiting for OCM and the add-on controller to install the agent in that namespace")
+		Eventually(func() string {
+			return kubectlJSONPath(
+				"get", "managedclusteraddon", addonName, "--namespace", loopbackClusterName,
+				"-o", "jsonpath={.status.namespace}",
+			)
+		}).WithTimeout(3 * time.Minute).WithPolling(2 * time.Second).Should(Equal(customAddonNamespace))
+		_, err = utils.Run(exec.Command(
+			"kubectl", "rollout", "status", "deployment/dynamic-scoring-agent",
+			"--namespace", customAddonNamespace, "--timeout=5m",
+		))
+		Expect(err).NotTo(HaveOccurred())
+
+		By("registering a scorer that uses the existing mock scorer")
+		scorer := fmt.Sprintf(`apiVersion: dynamic-scoring.open-cluster-management.io/v1alpha1
+kind: DynamicScorer
+metadata:
+  name: e2e-custom-namespace-scorer
+  namespace: %s
+spec:
+  description: Scorer used to verify custom add-on namespace distribution
+  configURL: http://dsf-e2e-scorer.%s.svc.cluster.local:8080/config
+  configSyncMode: None
+  location: Internal
+  scoreDestination: AddOnPlacementScore
+  source:
+    type: None
+  scoring:
+    host: http://dsf-e2e-scorer.%s.svc.cluster.local:8080
+    path: /scoring
+    params:
+      name: e2e-custom-namespace-score
+      interval: 2
+`, hubNamespace, scorerNamespace, scorerNamespace)
+		apply = exec.Command("kubectl", "apply", "-f", "-")
+		apply.Stdin = strings.NewReader(scorer)
+		_, err = utils.Run(apply)
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() string {
+			return kubectlJSONPath(
+				"get", "dynamicscorer", "e2e-custom-namespace-scorer", "--namespace", hubNamespace,
+				"-o", "jsonpath={.status.healthStatus}",
+			)
+		}).WithTimeout(3 * time.Minute).WithPolling(2 * time.Second).Should(Equal("Active"))
+		Eventually(func() string {
+			return manifestWorkConfigMapNamespace(loopbackClusterName)
+		}).WithTimeout(time.Minute).WithPolling(time.Second).Should(Equal(customAddonNamespace))
+		Eventually(func() []string {
+			return manifestWorkScorerNames()
+		}).WithTimeout(time.Minute).WithPolling(time.Second).
+			Should(ContainElement("e2e-custom-namespace-scorer"))
+		Eventually(func() string {
+			return kubectlJSONPath(
+				"get", "addonplacementscores", "e2e-custom-namespace-score", "--namespace", loopbackClusterName,
+				"-o", "jsonpath={.status.scores[0].value}",
+			)
+		}).WithTimeout(3 * time.Minute).WithPolling(2 * time.Second).Should(Equal("42"))
+
+		By("disabling placement-driven reinstall so the deleted add-on is not recreated")
+		_, err = utils.Run(exec.Command(
+			"kubectl", "patch", "clustermanagementaddon", addonName,
+			"--type=merge", "--patch", `{"spec":{"installStrategy":{"type":"Manual","placements":[]}}}`,
+		))
+		Expect(err).NotTo(HaveOccurred())
+
+		By("deleting the ManagedClusterAddOn and verifying its owned hub ManifestWork is garbage-collected")
+		_, err = utils.Run(exec.Command(
+			"kubectl", "delete", "managedclusteraddon", addonName, "--namespace", loopbackClusterName,
+		))
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() string {
+			return kubectlJSONPath(
+				"get", "managedclusteraddon", addonName, "--namespace", loopbackClusterName,
+				"-o", "jsonpath={.metadata.uid}",
+			)
+		}).WithTimeout(time.Minute).WithPolling(2 * time.Second).Should(BeEmpty())
+		Eventually(func() string {
+			return kubectlJSONPath(
+				"get", "manifestwork", "dynamic-scoring-config-manifestwork", "--namespace", loopbackClusterName,
+				"-o", "jsonpath={.metadata.name}",
+			)
+		}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(BeEmpty())
 	})
 })
 
@@ -912,10 +1041,10 @@ func kubectlJSONPath(args ...string) string {
 	return strings.TrimSpace(string(output))
 }
 
-func manifestWorkScorerNames(clusterName string) []string {
+func manifestWorkScorerNames() []string {
 	workJSON := kubectlJSONPath(
 		"get", "manifestwork", "dynamic-scoring-config-manifestwork",
-		"--namespace", clusterName,
+		"--namespace", loopbackClusterName,
 		"-o", "json",
 	)
 	if workJSON == "" {
@@ -948,6 +1077,32 @@ func manifestWorkScorerNames(clusterName string) []string {
 		names = append(names, summary.Name)
 	}
 	return names
+}
+
+func manifestWorkConfigMapNamespace(clusterName string) string {
+	workJSON := kubectlJSONPath(
+		"get", "manifestwork", "dynamic-scoring-config-manifestwork",
+		"--namespace", clusterName, "-o", "json",
+	)
+	var work struct {
+		Spec struct {
+			Workload struct {
+				Manifests []json.RawMessage `json:"manifests"`
+			} `json:"workload"`
+		} `json:"spec"`
+	}
+	if workJSON == "" || json.Unmarshal([]byte(workJSON), &work) != nil || len(work.Spec.Workload.Manifests) == 0 {
+		return ""
+	}
+	var configMap struct {
+		Metadata struct {
+			Namespace string `json:"namespace"`
+		} `json:"metadata"`
+	}
+	if json.Unmarshal(work.Spec.Workload.Manifests[0], &configMap) != nil {
+		return ""
+	}
+	return configMap.Metadata.Namespace
 }
 
 func e2eOCMBundleVersion() string {

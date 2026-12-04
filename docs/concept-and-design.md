@@ -126,7 +126,14 @@ When implementing the scoring API in these use cases, the PF operator doesn't ne
 
 Users of this framework implement (or select) a scoring API and register it with the Dynamic Scoring Framework.
 
-Registered APIs are distributed as ConfigMaps to managed clusters according to each DynamicScorer's targeting mode:
+Registered APIs are distributed as ConfigMaps to managed clusters according to each
+DynamicScorer's targeting mode. Distribution starts after the
+`dynamic-scoring-framework` ManagedClusterAddOn exists and reports the agent install
+namespace in `status.namespace`. The hub controller places the ConfigMap in that
+namespace and creates one shared ManifestWork per spoke, owned by that ManagedClusterAddOn.
+Removing the add-on therefore garbage-collects its scorer-config work. Add-on lifecycle
+controls whether the agent is installed; scorer Placement decisions only control which
+summaries are included in its shared config.
 
 - **Without `spec.placementRef` (legacy targeting):** The singleton `DynamicScoringConfig` in the controller namespace governs distribution. The scorer is eligible on every managed cluster except where a mask excludes it. If the config is absent or deleted, legacy scorers are not distributed.
 - **With `spec.placementRef` (Placement targeting):** The PlacementDecisions from the referenced same-namespace OCM Placement select the recipient clusters. `DynamicScoringConfig`, including its masks, is ignored for that scorer and does not need to exist. A missing, deleted, or empty Placement means the scorer is distributed to no clusters.
@@ -136,7 +143,7 @@ Removing `spec.placementRef` returns the scorer to legacy targeting.
 If the referenced Placement selects clusters based on AddOnPlacementScore values produced by this scorer, selection can be self-referential: no score is
 produced until the scorer is distributed, while distribution depends on the Placement decision.
 
-The DynamicScoringAgent deployed in each managed cluster monitors the distributed ConfigMap, retrieves time-series metrics from Prometheus, and calls the scoring API using these metrics as input.
+The DynamicScoringAgent deployed in each managed cluster monitors the distributed ConfigMap in its add-on install namespace, retrieves time-series metrics from Prometheus, and calls the scoring API using these metrics as input.
 
 The scoring results are exposed via the agent's metrics endpoint, stored in each cluster's Prometheus, and further aggregated in the hub cluster. This information can then be used for dynamic resource adjustments.
 
