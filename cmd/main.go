@@ -258,10 +258,11 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.DynamicScoringConfigReconciler{
-		Client:    mgr.GetClient(),
-		Scheme:    mgr.GetScheme(),
-		Namespace: controllerNamespace,
-		APIReader: mgr.GetAPIReader(),
+		Client:               mgr.GetClient(),
+		Scheme:               mgr.GetScheme(),
+		Namespace:            controllerNamespace,
+		ManagedClusterReader: mgr.GetAPIReader(),
+		ManifestWorkReader:   mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "DynamicScoringConfig")
 		os.Exit(1)

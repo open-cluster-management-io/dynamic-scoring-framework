@@ -54,7 +54,9 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 				ObjectMeta: metav1.ObjectMeta{Name: common.DynamicScoringConfigName, Namespace: "other-namespace"},
 			}
 			kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(config).Build()
-			reconciler := &DynamicScoringConfigReconciler{Client: kubeClient, Namespace: "controller-namespace"}
+			reconciler := &DynamicScoringConfigReconciler{
+				Client: kubeClient, ManagedClusterReader: kubeClient, ManifestWorkReader: kubeClient, Namespace: "controller-namespace",
+			}
 
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
 				Name: config.Name, Namespace: config.Namespace,
@@ -84,7 +86,7 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			kubeClient := fake.NewClientBuilder().WithScheme(scheme).
 				WithObjects(cluster, config, &scorer).Build()
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: kubeClient, APIReader: kubeClient, Namespace: hubNamespace,
+				Client: kubeClient, ManagedClusterReader: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
 			}
 			request := ctrl.Request{NamespacedName: types.NamespacedName{
 				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
@@ -150,7 +152,7 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			kubeClient := fake.NewClientBuilder().WithScheme(scheme).
 				WithObjects(cluster, addon, placement, decision, &placed, &legacy, &existingWork).Build()
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: kubeClient, APIReader: kubeClient, Namespace: hubNamespace,
+				Client: kubeClient, ManagedClusterReader: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
 			}
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
 				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
@@ -196,7 +198,7 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			kubeClient := fake.NewClientBuilder().WithScheme(scheme).
 				WithObjects(config, cluster, &existingWork).Build()
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: kubeClient, APIReader: kubeClient, Namespace: hubNamespace,
+				Client: kubeClient, ManagedClusterReader: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
 			}
 
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
@@ -237,7 +239,7 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 				WithObjects(config, cluster, addon, &existingWork).Build()
 			racingClient := &manifestWorkDeleteRaceClient{Client: baseClient}
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: racingClient, APIReader: baseClient, Namespace: hubNamespace,
+				Client: racingClient, ManagedClusterReader: baseClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
 			}
 
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
@@ -297,7 +299,7 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 				WithObjects(config, cluster, testManagedClusterAddon("cluster-a", "custom-addon-ns"),
 					placement, decision, &placed, &legacy, &existingWork).Build()
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: kubeClient, APIReader: kubeClient, Namespace: hubNamespace,
+				Client: kubeClient, ManagedClusterReader: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
 			}
 
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
@@ -384,7 +386,7 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 				Client: baseClient, failNamespace: "cluster-a", fail: true,
 			}
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: failingClient, APIReader: baseClient, Namespace: hubNamespace,
+				Client: failingClient, ManagedClusterReader: baseClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
 			}
 
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
@@ -483,7 +485,7 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			))).To(BeTrue(), "the fake client should preserve the equivalent serialized manifest")
 			trackingClient := &manifestWorkUpdateTrackingClient{Client: baseClient}
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: trackingClient, APIReader: baseClient, Namespace: hubNamespace,
+				Client: trackingClient, ManagedClusterReader: baseClient, ManifestWorkReader: baseClient, Namespace: hubNamespace,
 			}
 
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
@@ -548,15 +550,17 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 				cluster, testManagedClusterAddon("cluster-a", "custom-addon-ns"),
 				placement, decision, &validPlaced, &malformed, &legacy, config,
 			).Build()
-			reader := rejectMalformedPlacementReader{Reader: baseClient}
+			cachedClient := rejectManagedClusterListClient{Client: rejectMalformedPlacementClient{Client: baseClient}}
+			managedClusterReader := managedClusterListOnlyReader{Reader: baseClient}
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: baseClient, APIReader: reader, Namespace: hubNamespace,
+				Client: cachedClient, ManagedClusterReader: &managedClusterReader, ManifestWorkReader: baseClient, Namespace: hubNamespace,
 			}
 
 			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
 				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
 			}})
 			Expect(err).NotTo(HaveOccurred())
+			Expect(managedClusterReader.managedClusterLists).To(Equal(1))
 			expectScorerNamesInManifestWork(ctx, baseClient, "cluster-a", "legacy", "valid-placed")
 		})
 
@@ -627,7 +631,7 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			Expect(selected).To(HaveKey("cluster-c"))
 
 			reconciler := &DynamicScoringConfigReconciler{
-				Client: reader, APIReader: reader, Namespace: hubNamespace,
+				Client: reader, ManagedClusterReader: reader, ManifestWorkReader: reader, Namespace: hubNamespace,
 			}
 			_, err = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
 				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
@@ -893,11 +897,52 @@ func (c *manifestWorkUpdateFailureClient) Update(
 	return c.Client.Update(ctx, obj, opts...)
 }
 
-type rejectMalformedPlacementReader struct {
-	client.Reader
+type rejectMalformedPlacementClient struct {
+	client.Client
 }
 
-func (r rejectMalformedPlacementReader) Get(
+type rejectManagedClusterListClient struct {
+	client.Client
+}
+
+func (c rejectManagedClusterListClient) List(
+	ctx context.Context,
+	list client.ObjectList,
+	opts ...client.ListOption,
+) error {
+	if _, ok := list.(*clusterv1.ManagedClusterList); ok {
+		return fmt.Errorf("ManagedClusterList must use ManagedClusterReader")
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+type managedClusterListOnlyReader struct {
+	client.Reader
+	managedClusterLists int
+}
+
+func (r *managedClusterListOnlyReader) List(
+	ctx context.Context,
+	list client.ObjectList,
+	opts ...client.ListOption,
+) error {
+	if _, ok := list.(*clusterv1.ManagedClusterList); !ok {
+		return fmt.Errorf("unexpected direct API List for %T", list)
+	}
+	r.managedClusterLists++
+	return r.Reader.List(ctx, list, opts...)
+}
+
+func (r *managedClusterListOnlyReader) Get(
+	context.Context,
+	client.ObjectKey,
+	client.Object,
+	...client.GetOption,
+) error {
+	return fmt.Errorf("unexpected direct API Get")
+}
+
+func (c rejectMalformedPlacementClient) Get(
 	ctx context.Context,
 	key client.ObjectKey,
 	obj client.Object,
@@ -906,5 +951,5 @@ func (r rejectMalformedPlacementReader) Get(
 	if key.Name == "/" {
 		return fmt.Errorf("invalid Placement name %q", key.Name)
 	}
-	return r.Reader.Get(ctx, key, obj, opts...)
+	return c.Client.Get(ctx, key, obj, opts...)
 }

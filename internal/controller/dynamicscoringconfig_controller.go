@@ -50,7 +50,16 @@ type DynamicScoringConfigReconciler struct {
 	client.Client
 	Scheme    *runtime.Scheme
 	Namespace string
-	APIReader client.Reader
+	// ManagedClusterReader is used only to list ManagedClusters directly from
+	// the API server. RBAC grants this controller list but not watch on
+	// ManagedClusters. Listing through the cache would lazily start an informer
+	// that requires watch permission; without that watch, new clusters also
+	// would not trigger reconciliation.
+	ManagedClusterReader client.Reader
+	// ManifestWorkReader intentionally bypasses the manager cache for targeted
+	// ManifestWork lookups. ManifestWorks are not watched/cached, and the
+	// controller is not granted cluster-wide list/watch RBAC for them.
+	ManifestWorkReader client.Reader
 }
 
 const dsFinalizer = "dynamic-scoring.open-cluster-management.io/dynamic-scoring-config-finalizer"
@@ -122,9 +131,10 @@ func (r *DynamicScoringConfigReconciler) Reconcile(ctx context.Context, req ctrl
 		return ctrl.Result{}, err
 	}
 
-	// list all ManagedClusters
+	// List ManagedClusters directly: the controller has list-only RBAC, and
+	// using the cache here would start an informer that also needs watch access.
 	var clusters clusterv1.ManagedClusterList
-	if err := r.APIReader.List(ctx, &clusters); err != nil {
+	if err := r.ManagedClusterReader.List(ctx, &clusters); err != nil {
 		klog.ErrorS(err, "Failed to list ManagedClusters")
 		return ctrl.Result{}, err
 	}
@@ -146,7 +156,7 @@ func (r *DynamicScoringConfigReconciler) Reconcile(ctx context.Context, req ctrl
 			continue
 		}
 		selectedClusters, err := readSelectedClusters(
-			ctx, r.APIReader, r.Namespace, placementName,
+			ctx, r.Client, r.Namespace, placementName,
 		)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -165,7 +175,7 @@ func (r *DynamicScoringConfigReconciler) Reconcile(ctx context.Context, req ctrl
 	for _, cluster := range clusters.Items {
 		clusterName := cluster.Name
 		var addon addonapiv1beta1.ManagedClusterAddOn
-		if err := r.APIReader.Get(ctx, client.ObjectKey{
+		if err := r.Get(ctx, client.ObjectKey{
 			Namespace: clusterName,
 			Name:      common.DynamicScoringAddonName,
 		}, &addon); err != nil {
@@ -181,7 +191,7 @@ func (r *DynamicScoringConfigReconciler) Reconcile(ctx context.Context, req ctrl
 			continue
 		}
 		currentSummaries := clusterToSummaries[clusterName]
-		err := updateConfigManifestWork(ctx, r.Client, r.APIReader, clusterName, addon, addon.Status.Namespace, currentSummaries, !configDeleting)
+		err := updateConfigManifestWork(ctx, r.Client, r.ManifestWorkReader, clusterName, addon, addon.Status.Namespace, currentSummaries, !configDeleting)
 		if err != nil {
 			klog.ErrorS(err, "Failed to update ManifestWork for cluster", "cluster", clusterName)
 			reconcileErrors = append(reconcileErrors, fmt.Errorf("failed to update ManifestWork for cluster %s: %w", clusterName, err))
@@ -211,10 +221,12 @@ func (r *DynamicScoringConfigReconciler) SetupWithManager(mgr ctrl.Manager) erro
 	if r.Namespace == "" {
 		return fmt.Errorf("controller namespace must be set")
 	}
-	if r.APIReader == nil {
-		return fmt.Errorf("uncached API reader must be set")
+	if r.ManagedClusterReader == nil {
+		return fmt.Errorf("ManagedCluster reader must be set")
 	}
-
+	if r.ManifestWorkReader == nil {
+		return fmt.Errorf("ManifestWork reader must be set")
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&dynamicscoringv1alpha1.DynamicScoringConfig{}).
 		Named("dynamicscoringconfig").
@@ -567,7 +579,7 @@ func buildConfigManifestWorkForAddon(
 func updateConfigManifestWork(
 	ctx context.Context,
 	c client.Client,
-	reader client.Reader,
+	manifestWorkReader client.Reader,
 	clusterName string,
 	addon addonapiv1beta1.ManagedClusterAddOn,
 	addonNamespace string,
@@ -576,14 +588,16 @@ func updateConfigManifestWork(
 ) error {
 	manifest := buildConfigManifestWorkForAddon(clusterName, addonNamespace, &addon, currentSummaries)
 	var existing workv1.ManifestWork
-	err := reader.Get(ctx, client.ObjectKeyFromObject(&manifest), &existing)
+	err := manifestWorkReader.Get(ctx, client.ObjectKeyFromObject(&manifest), &existing)
 	if errors.IsNotFound(err) {
 		if !createIfMissing {
 			return nil
 		}
 		if err := c.Create(ctx, &manifest); err != nil {
 			if errors.IsAlreadyExists(err) {
-				return updateConfigManifestWork(ctx, c, reader, clusterName, addon, addonNamespace, currentSummaries, createIfMissing)
+				// Another reconciler may have created the work since the read. Return
+				// the error so controller-runtime retries and reads the existing work.
+				return err
 			}
 			if errors.IsNotFound(err) {
 				return nil
