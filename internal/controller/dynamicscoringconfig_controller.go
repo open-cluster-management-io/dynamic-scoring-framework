@@ -135,6 +135,11 @@ func (r *DynamicScoringConfigReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 	installedDSFAddons := make([]addonapiv1beta1.ManagedClusterAddOn, 0, len(addonList.Items))
 	for _, addon := range addonList.Items {
+		// Defensive only: the manager cache is already scoped to this add-on
+		// name (see the cache.ByObject Field selector in cmd/main.go), so the
+		// cached List normally returns DSF add-ons exclusively. This keeps the
+		// reconciler correct if it is ever wired to an unscoped client, such as
+		// the fake clients used in tests.
 		if addon.Name != common.DynamicScoringAddonName {
 			continue
 		}

@@ -28,6 +28,7 @@ import (
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -42,6 +43,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"open-cluster-management.io/dynamic-scoring/internal/controller"
+	"open-cluster-management.io/dynamic-scoring/pkg/common"
 
 	dynamicscoringv1alpha1 "open-cluster-management.io/dynamic-scoring/api/v1alpha1"
 	// +kubebuilder:scaffold:imports
@@ -222,7 +224,22 @@ func main() {
 					},
 				},
 				// ManagedClusterAddOns live in each managed cluster's namespace.
-				&addonapiv1beta1.ManagedClusterAddOn{}: {},
+				// The manager only ever reads the DSF add-on, so the informer is
+				// scoped to its fixed name instead of caching every add-on in
+				// every cluster namespace.
+				//
+				// WARNING: this scopes the shared manager cache, not just a
+				// watch. The cached client (mgr.GetClient()) only contains
+				// add-ons named common.DynamicScoringAddonName: a List returns
+				// only DSF add-ons, and a Get of any other add-on returns
+				// NotFound. Do not reuse this cache for other
+				// ManagedClusterAddOns; read them through mgr.GetAPIReader() or
+				// a dedicated uncached client instead. This only narrows what
+				// is cached and watched; it does not change the controller's
+				// RBAC, which still permits listing all add-ons.
+				&addonapiv1beta1.ManagedClusterAddOn{}: {
+					Field: fields.OneTermEqualSelector("metadata.name", common.DynamicScoringAddonName),
+				},
 			},
 		},
 		Metrics:                metricsServerOptions,
