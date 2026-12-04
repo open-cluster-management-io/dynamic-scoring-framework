@@ -139,7 +139,7 @@ controls whether the agent is installed; scorer Placement decisions only control
 summaries are included in its shared config.
 
 - **Without `spec.placementRef` (legacy targeting):** The singleton `DynamicScoringConfig` in the controller namespace governs distribution. The scorer is eligible on every managed cluster except where a mask excludes it. If the config is absent or deleted, legacy scorers are not distributed.
-- **With `spec.placementRef` (Placement targeting):** The PlacementDecisions from the referenced same-namespace OCM Placement select the recipient clusters. `DynamicScoringConfig`, including its masks, is ignored for that scorer and does not need to exist. A missing, deleted, or empty Placement means the scorer is distributed to no clusters.
+- **With `spec.placementRef` (Placement targeting):** The PlacementDecisions from the referenced same-namespace OCM Placement select the recipient clusters. `DynamicScoringConfig`, including its masks, is ignored for that scorer and does not need to exist. A missing or deleted Placement, or one whose PlacementDecisions select no clusters, means the scorer is distributed to no clusters. An empty Placement `spec` is not an empty selection: with a bound ManagedClusterSet it selects all eligible clusters.
 
 Removing `spec.placementRef` returns the scorer to legacy targeting.
 
@@ -627,8 +627,8 @@ graph LR
 
 ##### Excluding Unnecessary DynamicScorers with Mask
 
-By default, all registered DynamicScorers are included in the ConfigMap distributed to each managed cluster when they are active.
-However, the mask field defined in the DynamicScoringConfig spec is used to restrict which DynamicScorer information is distributed to each managed cluster.
+By default, an active DynamicScorer that does not set `spec.placementRef` is included in the ConfigMap distributed to each managed cluster. Placement-backed scorers are included only on the clusters selected by their Placement.
+The `mask` field in the `DynamicScoringConfig` spec restricts which legacy (non-placement) DynamicScorers are distributed to each managed cluster. Masks do not apply to Placement-backed scorers; change the referenced Placement's selection instead.
 
 For example, if a cluster does not have a GPU and does not need GPU scoring, you can exclude GPU-related DynamicScorer info with a Mask:
 

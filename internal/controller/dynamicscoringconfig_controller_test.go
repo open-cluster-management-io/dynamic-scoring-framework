@@ -369,7 +369,7 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 			if err == nil {
 				Expect(actualConfig.Finalizers).To(BeEmpty())
 			} else {
-				Expect(err).To(HaveOccurred())
+				Expect(apierrors.IsNotFound(err)).To(BeTrue())
 			}
 
 			actualWork := &workv1.ManifestWork{}

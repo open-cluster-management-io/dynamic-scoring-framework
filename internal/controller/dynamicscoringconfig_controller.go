@@ -99,7 +99,7 @@ func (r *DynamicScoringConfigReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 
 	// add finalizer if not present
-	if configExists && !controllerutil.ContainsFinalizer(&config, dsFinalizer) {
+	if configExists && config.DeletionTimestamp.IsZero() && !controllerutil.ContainsFinalizer(&config, dsFinalizer) {
 		klog.InfoS("Adding Finalizer for DynamicScoringConfig", "name", config.Name)
 		controllerutil.AddFinalizer(&config, dsFinalizer)
 		if err := r.Update(ctx, &config); err != nil {
@@ -658,8 +658,12 @@ func updateConfigManifestWork(
 		return nil
 	}
 
-	manifest.ResourceVersion = existing.ResourceVersion
-	return c.Update(ctx, &manifest)
+	// Update the fetched object in place so we preserve finalizers and any
+	// metadata/spec fields added by the work controllers; only the fields
+	// this controller owns are overwritten.
+	existing.OwnerReferences = manifest.OwnerReferences
+	existing.Spec.Workload = manifest.Spec.Workload
+	return c.Update(ctx, &existing)
 }
 
 func manifestWorkMatches(existing, desired workv1.ManifestWork) bool {
@@ -690,12 +694,16 @@ func configMapFromManifest(manifest runtime.RawExtension) (corev1.ConfigMap, err
 		if err != nil {
 			return configMap, err
 		}
-		return configMap, json.Unmarshal(serialized, &configMap)
+		// Assign before returning: the combined form relies on unspecified
+		// operand evaluation order.
+		err = json.Unmarshal(serialized, &configMap)
+		return configMap, err
 	}
 	if len(manifest.Raw) == 0 {
 		return configMap, fmt.Errorf("manifest has neither Object nor Raw content")
 	}
-	return configMap, json.Unmarshal(manifest.Raw, &configMap)
+	err := json.Unmarshal(manifest.Raw, &configMap)
+	return configMap, err
 }
 
 func getValidIncludeClusterName(scorer dynamicscoringv1alpha1.DynamicScorer) bool {

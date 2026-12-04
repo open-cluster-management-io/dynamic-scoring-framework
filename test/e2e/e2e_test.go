@@ -477,6 +477,11 @@ spec:
 			return manifestWorkScorerNames()
 		}).WithTimeout(time.Minute).WithPolling(time.Second).
 			Should(ConsistOf("e2e-mixed-placed"))
+		_, err = utils.Run(exec.Command(
+			"kubectl", "delete", "addonplacementscores", "e2e-mixed-placed-score",
+			"--namespace", loopbackClusterName, "--ignore-not-found",
+		))
+		Expect(err).NotTo(HaveOccurred())
 		Eventually(func() string {
 			return kubectlJSONPath(
 				"get", "addonplacementscores", "e2e-mixed-placed-score", "--namespace", loopbackClusterName,
@@ -717,16 +722,16 @@ spec:
 			"kubectl", "delete", "managedclusteraddon", addonName, "--namespace", loopbackClusterName,
 		))
 		Expect(err).NotTo(HaveOccurred())
-		Eventually(func() string {
-			return kubectlJSONPath(
+		Eventually(func() (string, error) {
+			return kubectlJSONPathChecked(
 				"get", "managedclusteraddon", addonName, "--namespace", loopbackClusterName,
-				"-o", "jsonpath={.metadata.uid}",
+				"--ignore-not-found", "-o", "jsonpath={.metadata.uid}",
 			)
 		}).WithTimeout(time.Minute).WithPolling(2 * time.Second).Should(BeEmpty())
-		Eventually(func() string {
-			return kubectlJSONPath(
+		Eventually(func() (string, error) {
+			return kubectlJSONPathChecked(
 				"get", "manifestwork", "dynamic-scoring-config-manifestwork", "--namespace", loopbackClusterName,
-				"-o", "jsonpath={.metadata.name}",
+				"--ignore-not-found", "-o", "jsonpath={.metadata.name}",
 			)
 		}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(BeEmpty())
 	})
@@ -1045,6 +1050,14 @@ func kubectlJSONPath(args ...string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(output))
+}
+
+func kubectlJSONPathChecked(args ...string) (string, error) {
+	output, err := exec.Command("kubectl", args...).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("kubectl %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(output)))
+	}
+	return strings.TrimSpace(string(output)), nil
 }
 
 func manifestWorkScorerNames() []string {
