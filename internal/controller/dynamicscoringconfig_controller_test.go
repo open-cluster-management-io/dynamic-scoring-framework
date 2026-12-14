@@ -225,6 +225,83 @@ var _ = Describe("DynamicScoringConfig helpers", func() {
 		})
 	})
 
+	Context("scorer summary validation", func() {
+		It("summarizes a None-source scorer without source params using zeroed source fields", func(ctx SpecContext) {
+			scheme := runtime.NewScheme()
+			Expect(corev1.AddToScheme(scheme)).To(Succeed())
+			Expect(addonapiv1beta1.Install(scheme)).To(Succeed())
+			Expect(workv1.Install(scheme)).To(Succeed())
+			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
+
+			config := &dynamicscoringv1alpha1.DynamicScoringConfig{ObjectMeta: metav1.ObjectMeta{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}}
+			scorer := validSummaryScorer("none-source-scorer")
+			scorer.Namespace = hubNamespace
+			addon := testManagedClusterAddon("cluster-a", "custom-addon-ns")
+			kubeClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(config, &scorer, addon).Build()
+			reconciler := &DynamicScoringConfigReconciler{
+				Client: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
+			}
+
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}})
+			Expect(err).NotTo(HaveOccurred())
+
+			work := &workv1.ManifestWork{}
+			Expect(kubeClient.Get(ctx, types.NamespacedName{
+				Name: common.ManifestWorkConfigMapName, Namespace: "cluster-a",
+			}, work)).To(Succeed())
+			Expect(work.Spec.Workload.Manifests).To(HaveLen(1))
+			var configMap corev1.ConfigMap
+			Expect(json.Unmarshal(work.Spec.Workload.Manifests[0].Raw, &configMap)).To(Succeed())
+			var summaries []common.ScorerSummary
+			Expect(json.Unmarshal([]byte(configMap.Data["summaries"]), &summaries)).To(Succeed())
+			Expect(summaries).To(HaveLen(1))
+			summary := summaries[0]
+			Expect(summary.Name).To(Equal("none-source-scorer"))
+			Expect(summary.SourceType).To(Equal(common.SourceTypeNone))
+			Expect(summary.SourceEndpoint).To(Equal("http://scorer.example.com"))
+			Expect(summary.SourceEndpointAuthName).To(BeEmpty())
+			Expect(summary.SourceEndpointAuthKey).To(BeEmpty())
+			Expect(summary.SourceQuery).To(BeEmpty())
+			Expect(summary.SourceRange).To(Equal(0))
+			Expect(summary.SourceStep).To(Equal(0))
+			Expect(summary.ScoringEndpoint).To(Equal("http://scorer.example.com/score"))
+			Expect(summary.ScoringInterval).To(Equal(30))
+		})
+
+		It("excludes a Prometheus scorer missing source query, range, and step", func(ctx SpecContext) {
+			scheme := runtime.NewScheme()
+			Expect(corev1.AddToScheme(scheme)).To(Succeed())
+			Expect(addonapiv1beta1.Install(scheme)).To(Succeed())
+			Expect(workv1.Install(scheme)).To(Succeed())
+			Expect(dynamicscoringv1alpha1.AddToScheme(scheme)).To(Succeed())
+
+			config := &dynamicscoringv1alpha1.DynamicScoringConfig{ObjectMeta: metav1.ObjectMeta{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}}
+			scorer := validSummaryScorer("prometheus-scorer")
+			scorer.Namespace = hubNamespace
+			scorer.Spec.Source.Type = common.SourceTypePrometheus
+			addon := testManagedClusterAddon("cluster-a", "custom-addon-ns")
+			kubeClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(config, &scorer, addon).Build()
+			reconciler := &DynamicScoringConfigReconciler{
+				Client: kubeClient, ManifestWorkReader: kubeClient, Namespace: hubNamespace,
+			}
+
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
+				Name: common.DynamicScoringConfigName, Namespace: hubNamespace,
+			}})
+			Expect(err).NotTo(HaveOccurred())
+
+			expectScorerNamesInManifestWork(ctx, kubeClient, "cluster-a")
+		})
+	})
+
 	Context("deleting singleton config", func() {
 		It("releases its finalizer without waiting for an absent add-on's owned work to disappear", func(ctx SpecContext) {
 			scheme := runtime.NewScheme()

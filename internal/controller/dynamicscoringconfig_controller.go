@@ -474,23 +474,19 @@ func buildClusterToSummariesWithPlacements(
 			}
 
 			sourceFullEndpoint, err := getValidSourceFullEndpoint(scorer)
-			if err != nil {
+			if err != nil && sourceType != common.SourceTypeNone {
 				klog.ErrorS(err, "Failed to get valid Source Full Endpoint", "scorer", scorer.Name)
-				if sourceType != common.SourceTypeNone {
-					continue
-				}
+				continue
 			}
 			sourceEndpointAuthName, sourceEndpointAuthKey, err := getValidSourceAuthSecretRef(scorer)
-			if err != nil {
+			if err != nil && sourceType != common.SourceTypeNone {
 				klog.ErrorS(err, "Failed to get valid Source Auth Secret Ref", "scorer", scorer.Name)
-				if sourceType != common.SourceTypeNone {
-					continue
-				}
+				continue
 			}
 
 			scoringFullEndpoint, err := getValidScoringFullEndpoint(scorer)
 			if err != nil {
-				klog.ErrorS(err, "Failed to get valid Source Full Endpoint", "scorer", scorer.Name)
+				klog.ErrorS(err, "Failed to get valid Scoring Full Endpoint", "scorer", scorer.Name)
 				continue
 			}
 			scoringEndpointAuthName, scoringEndpointAuthKey, err := getValidScoringAuthSecretRef(scorer)
@@ -499,26 +495,22 @@ func buildClusterToSummariesWithPlacements(
 				continue
 			}
 
-			sourceQuery, err := getValidSourceQuery(scorer)
-			if err != nil {
-				klog.ErrorS(err, "Failed to get valid Source Query", "scorer", scorer.Name)
-				if sourceType != common.SourceTypeNone {
+			sourceQuery, sourceRange, sourceStep := "", 0, 0
+			if sourceType != common.SourceTypeNone {
+				var err error
+				sourceQuery, err = getValidSourceQuery(scorer)
+				if err != nil {
+					klog.ErrorS(err, "Failed to get valid Source Query", "scorer", scorer.Name)
 					continue
 				}
-			}
-
-			sourceRange, err := getValidSourceRange(scorer)
-			if err != nil {
-				klog.ErrorS(err, "Failed to get valid Source Range", "scorer", scorer.Name)
-				if sourceType != common.SourceTypeNone {
+				sourceRange, err = getValidSourceRange(scorer)
+				if err != nil {
+					klog.ErrorS(err, "Failed to get valid Source Range", "scorer", scorer.Name)
 					continue
 				}
-			}
-
-			sourceStep, err := getValidSourceStep(scorer)
-			if err != nil {
-				klog.ErrorS(err, "Failed to get valid Source Step", "scorer", scorer.Name)
-				if sourceType != common.SourceTypeNone {
+				sourceStep, err = getValidSourceStep(scorer)
+				if err != nil {
+					klog.ErrorS(err, "Failed to get valid Source Step", "scorer", scorer.Name)
 					continue
 				}
 			}
