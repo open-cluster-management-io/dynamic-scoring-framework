@@ -62,9 +62,11 @@ func (r *DynamicScorerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	if err := r.Status().Update(ctx, &dynamicscorer); err != nil {
-		return ctrl.Result{}, err
-	}
+	// Do not write status here: a newly created DynamicScorer has an empty
+	// healthStatus, which fails the CRD's required enum validation (Active,
+	// Inactive, or Unknown) and causes an API-validation error loop (ACM-52867).
+	// The periodic health-check loop started in SetupWithManager owns all
+	// DynamicScorer status writes via syncScoringHealthz/syncScoringConfig.
 
 	return ctrl.Result{}, nil
 }
