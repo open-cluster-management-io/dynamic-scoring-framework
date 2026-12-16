@@ -30,6 +30,10 @@ spec:
             value: {{ .Values.spokeSetting.agent.imagePullSecrets | toJson | quote }}
           - name: DYNAMIC_SCORING_ADDON_NAMESPACE
             value: {{ .Values.spokeSetting.namespace | quote }}
+          - name: POD_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
 {{- with .Values.hubSetting.proxy }}
 {{- with .httpProxy }}
           - name: HTTP_PROXY
