@@ -94,11 +94,11 @@ The credential file must authorize pulls from the registry where the DSF agent i
 
 ### Option 2: Copy a DSF-specific pull Secret from the hub
 
-Use this option when the klusterlet credentials are unavailable or do not have access to the DSF image registry. DSF copies `dynamic-scoring-addon-pull-secret` from `open-cluster-management` on the hub to `hub-registry-secret` in the agent install namespace.
+Use this option when the klusterlet credentials are unavailable or do not have access to the DSF image registry. DSF copies `dynamic-scoring-addon-pull-secret` from the addon controller's installation namespace on the hub (`open-cluster-management` for the standalone manifests) to `hub-registry-secret` in the agent install namespace. The Secret is optional: when it is absent, the addon works without it and only the image-pull credentials from Option 1 are used.
 
 #### 1) Create the DSF pull Secret on the hub cluster
 
-Following are the steps to create the pull secret on hub cluster.
+Following are the steps to create the pull secret on hub cluster. Create the Secret in the addon controller's installation namespace; with the standalone manifests used below this is `open-cluster-management`.
 
 ```bash
 SERVICEACCOUNT=dynamic-scoring-image-puller

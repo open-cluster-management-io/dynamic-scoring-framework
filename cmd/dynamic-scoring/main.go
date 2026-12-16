@@ -7,6 +7,7 @@ import (
 	goflag "flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -34,11 +35,12 @@ import (
 )
 
 const (
-	// Hub side (source) pull secret location.
-	hubPullSecretNamespace = "open-cluster-management"
-	hubPullSecretName      = "dynamic-scoring-addon-pull-secret"
+	// hubPullSecretName is the optional Secret, looked up in the addon controller's
+	// installation namespace, that holds credentials for pulling the DSF agent image.
+	hubPullSecretName = "dynamic-scoring-addon-pull-secret"
 
-	// Managed side (target) pull secret name (created in the addon install namespace).
+	// managedPullSecretName is the pull secret name created in the agent install namespace
+	// on each managed cluster from the optional hub source Secret.
 	managedPullSecretName = "hub-registry-secret"
 )
 
@@ -72,34 +74,34 @@ func normalizeAddOnDeploymentConfigValuesFunc() addonfactory.AddOnDeploymentConf
 	}
 }
 
-// hubPullSecretValuesFunc reads a dockerconfigjson Secret from the hub cluster and passes it as template values
+// hubPullSecretValuesFunc reads an optional dockerconfigjson Secret from the addon
+// controller's installation namespace on the hub cluster and passes it as template values
 // so a pull secret can be created on the managed cluster via ManifestWork.
 //
-// This is intentionally best-effort: if the secret doesn't exist (or is malformed), we don't fail the addon.
-func hubPullSecretValuesFunc(kubeClient kubernetes.Interface) addonfactory.GetValuesFunc {
+// This is intentionally best-effort: if the secret doesn't exist (or is malformed), we
+// don't fail the addon. An empty namespace (POD_NAMESPACE unset) disables the lookup.
+func hubPullSecretValuesFunc(kubeClient kubernetes.Interface, namespace string) addonfactory.GetValuesFunc {
 	return func(
 		cluster *clusterv1.ManagedCluster,
 		addon *addonapiv1beta1.ManagedClusterAddOn,
 	) (addonfactory.Values, error) {
-		secret, err := kubeClient.CoreV1().Secrets(hubPullSecretNamespace).Get(
+		if namespace == "" {
+			return nil, nil
+		}
+
+		secret, err := kubeClient.CoreV1().Secrets(namespace).Get(
 			context.TODO(),
 			hubPullSecretName,
 			metav1.GetOptions{},
 		)
 		if err != nil {
-			klog.V(2).Infof(
-				"hub pull secret %s/%s not available: %v",
-				hubPullSecretNamespace,
-				hubPullSecretName,
-				err,
-			)
-			klog.Info("hub pull secret ", hubPullSecretNamespace, "/", hubPullSecretName, " not available")
+			klog.V(2).Infof("hub pull secret %s/%s not available: %v", namespace, hubPullSecretName, err)
 			return nil, nil
 		}
 		if secret.Type != corev1.SecretTypeDockerConfigJson {
 			klog.Warningf(
 				"hub pull secret %s/%s has unexpected type %q (expected %q)",
-				hubPullSecretNamespace,
+				namespace,
 				hubPullSecretName,
 				secret.Type,
 				corev1.SecretTypeDockerConfigJson,
@@ -110,14 +112,14 @@ func hubPullSecretValuesFunc(kubeClient kubernetes.Interface) addonfactory.GetVa
 		if len(b) == 0 {
 			klog.Warningf(
 				"hub pull secret %s/%s missing %q key",
-				hubPullSecretNamespace,
+				namespace,
 				hubPullSecretName,
 				corev1.DockerConfigJsonKey,
 			)
 			return nil, nil
 		}
 
-		klog.Info("hub pull secret ", hubPullSecretNamespace, "/", hubPullSecretName, " available")
+		klog.V(2).Infof("hub pull secret %s/%s available", namespace, hubPullSecretName)
 
 		return addonfactory.Values{
 			"PullSecretName":             managedPullSecretName,
@@ -216,6 +218,15 @@ func (c *addManagerConfig) runController(ctx context.Context, kubeConfig *rest.C
 
 	klog.Info("agent install namespace for AddOn ", dynamic_scoring.AddonName)
 
+	// The optional hub pull secret is looked up in the controller's installation
+	// namespace, which both deployment paths set from the downward API.
+	hubPullSecretNamespace := strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
+	if hubPullSecretNamespace == "" {
+		klog.Warningf("POD_NAMESPACE is empty; skipping optional hub pull secret %s lookup", hubPullSecretName)
+	} else {
+		klog.Infof("looking up optional hub pull secret %s/%s", hubPullSecretNamespace, hubPullSecretName)
+	}
+
 	agentAddon, err := addonfactory.NewAgentAddonFactory(
 		dynamic_scoring.AddonName,
 		dynamic_scoring.FS,
@@ -224,7 +235,7 @@ func (c *addManagerConfig) runController(ctx context.Context, kubeConfig *rest.C
 		WithConfigGVRs(utils.AddOnDeploymentConfigGVR).
 		WithGetValuesFuncs(
 			dynamic_scoring.GetDefaultValues,
-			hubPullSecretValuesFunc(kubeClient),
+			hubPullSecretValuesFunc(kubeClient, hubPullSecretNamespace),
 			addonfactory.GetAddOnDeploymentConfigValues(
 				deploymentConfigGetter,
 				normalizeAddOnDeploymentConfigValuesFunc(),

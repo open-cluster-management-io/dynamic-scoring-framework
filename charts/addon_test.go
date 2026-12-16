@@ -138,6 +138,7 @@ func TestAddonChart(t *testing.T) {
 					t.Errorf("%s=%q; want %q", name, got, want)
 				}
 			}
+			assertPodNamespaceFromFieldRef(t, deployment, "dynamic-scoring-addon-controller")
 
 			placementSpec := `clusterSets: [global]
 tolerations:
@@ -184,21 +185,7 @@ placements:
 				t.Fatal(err)
 			}
 			assertHubControllerSecurity(t, deployment, "manager", false)
-			var namespaceEnvFound bool
-			for _, container := range deployment.Spec.Template.Spec.Containers {
-				if container.Name != "manager" {
-					continue
-				}
-				for _, env := range container.Env {
-					if env.Name == "POD_NAMESPACE" && env.ValueFrom != nil &&
-						env.ValueFrom.FieldRef != nil && env.ValueFrom.FieldRef.FieldPath == "metadata.namespace" {
-						namespaceEnvFound = true
-					}
-				}
-			}
-			if !namespaceEnvFound {
-				t.Error("resource controller Deployment does not set POD_NAMESPACE from metadata.namespace")
-			}
+			assertPodNamespaceFromFieldRef(t, deployment, "manager")
 
 			managerRoleResource, ok := resources["ClusterRole/dynamic-scoring-framework-manager-role"]
 			if !ok {
@@ -360,6 +347,7 @@ func TestStaticAddonManifests(t *testing.T) {
 			t.Errorf("%s=%q; want %q", name, got, want)
 		}
 	}
+	assertPodNamespaceFromFieldRef(t, deployment, "dynamic-scoring-addon-controller")
 
 	addon, ok := resources["ClusterManagementAddOn/dynamic-scoring-framework"]
 	if !ok {
@@ -591,6 +579,29 @@ func contains(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// assertPodNamespaceFromFieldRef asserts the container sets POD_NAMESPACE from the
+// pod's own namespace via the downward API, so hub-side lookups follow the
+// installation namespace instead of a hardcoded one.
+func assertPodNamespaceFromFieldRef(t *testing.T, deployment appsv1.Deployment, containerName string) {
+	t.Helper()
+	namespaceEnvFound := false
+	for _, container := range deployment.Spec.Template.Spec.Containers {
+		if container.Name != containerName {
+			continue
+		}
+		for _, env := range container.Env {
+			if env.Name == "POD_NAMESPACE" && env.ValueFrom != nil &&
+				env.ValueFrom.FieldRef != nil && env.ValueFrom.FieldRef.FieldPath == "metadata.namespace" {
+				namespaceEnvFound = true
+			}
+		}
+	}
+	if !namespaceEnvFound {
+		t.Errorf("%s Deployment does not set POD_NAMESPACE from metadata.namespace for container %q",
+			deployment.Name, containerName)
+	}
 }
 
 func decodeResources(t *testing.T, output []byte) map[string]resource {
