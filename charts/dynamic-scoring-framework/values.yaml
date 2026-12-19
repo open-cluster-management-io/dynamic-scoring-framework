@@ -41,7 +41,11 @@ hubSetting:
     httpsProxy: ""
     noProxy: ""
 
-  # Skip creating the binding only when the global ClusterSet is bound to this namespace elsewhere.
+  # ManagedClusterSet used by the hub Placement and binding.
+  # Defaults to global for backward compatibility.
+  clusterSet: global
+
+  # Skip creating the binding only when the configured ClusterSet is bound to this namespace elsewhere.
   skipClusterSetBinding: false
   # Skip the chart Placement only when the CMA uses an externally managed Placement.
   skipPlacement: false
