@@ -2,10 +2,10 @@
 apiVersion: cluster.open-cluster-management.io/v1beta2
 kind: ManagedClusterSetBinding
 metadata:
-  name: global
+  name: {{ .Values.hubSetting.clusterSet }}
   namespace: {{ .Values.hubSetting.namespace }}
 spec:
-  clusterSet: global
+  clusterSet: {{ .Values.hubSetting.clusterSet }}
 {{- end }}
 {{- if not .Values.hubSetting.skipPlacement }}
 ---
@@ -16,7 +16,7 @@ metadata:
   namespace: {{ .Values.hubSetting.namespace }}
 spec:
   clusterSets:
-    - global
+    - {{ .Values.hubSetting.clusterSet }}
   tolerations:
   - key: cluster.open-cluster-management.io/unreachable
     operator: Equal
