@@ -425,3 +425,70 @@ func TestAgentRBACIsNamespacedAndLeastPrivilege(t *testing.T) {
 		t.Errorf("agent RoleBinding subjects = %#v; want %#v", binding.Subjects, wantSubjects)
 	}
 }
+
+func TestAgentServiceAccountTokenSecret(t *testing.T) {
+	const installNamespace = "custom-agent"
+
+	agentAddon, err := addonfactory.NewAgentAddonFactory(
+		AddonName, FS, "manifests/templates",
+	).
+		WithAgentInstallNamespace(func(
+			context.Context,
+			*addonapiv1beta1.ManagedClusterAddOn,
+		) (string, error) {
+			return installNamespace, nil
+		}).
+		BuildTemplateAgentAddon()
+	if err != nil {
+		t.Fatalf("build template agent addon: %v", err)
+	}
+
+	manifests, err := agentAddon.Manifests(
+		t.Context(),
+		&clusterv1.ManagedCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "cluster-a"},
+		},
+		&addonapiv1beta1.ManagedClusterAddOn{
+			ObjectMeta: metav1.ObjectMeta{Name: AddonName},
+		},
+	)
+	if err != nil {
+		t.Fatalf("render agent manifests: %v", err)
+	}
+
+	var secret *corev1.Secret
+
+	for _, manifest := range manifests {
+		if typed, ok := manifest.(*corev1.Secret); ok &&
+			typed.Name == "dynamic-scoring-agent-token" {
+			secret = typed
+			break
+		}
+	}
+	if secret == nil {
+		t.Fatal("agent ServiceAccount token Secret not found")
+	}
+	if secret.Namespace != installNamespace {
+		t.Errorf(
+			"Secret namespace = %q; want %q",
+			secret.Namespace,
+			installNamespace,
+		)
+	}
+	if secret.Type != corev1.SecretTypeServiceAccountToken {
+		t.Errorf(
+			"Secret type = %q; want %q",
+			secret.Type,
+			corev1.SecretTypeServiceAccountToken,
+		)
+	}
+
+	wantServiceAccount := "dynamic-scoring-agent-sa"
+	if got := secret.Annotations[corev1.ServiceAccountNameKey]; got != wantServiceAccount {
+		t.Errorf(
+			"ServiceAccount annotation = %q; want %q",
+			got,
+			wantServiceAccount,
+		)
+	}
+}
